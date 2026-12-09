@@ -1,0 +1,9 @@
+# 本地无关文件与系统杂项
+acl-recovery/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.vscode/
+.idea/
+node_modules/
