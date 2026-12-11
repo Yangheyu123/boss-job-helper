@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS海投助手 · 个人版
 // @namespace    https://github.com/Yangheyu123/boss-job-helper
-// @version      2.0.0
+// @version      2.0.1
 // @description  BOSS直聘个人定制海投工具：一线优先多选城市、精准薪资区间过滤、拟人防风控与投递记录管理
 // @author       BOSS海投助手 · 个人版
 // @match        https://www.zhipin.com/web/*
@@ -5889,6 +5889,12 @@
         return;
       }
 
+      // 切卡前清理上一轮可能晚到残留的「留在此页」弹窗
+      const leftoverModal = this._findVisibleGreetingStayTarget();
+      if (leftoverModal) {
+        await this._dismissGreetingModalTarget(leftoverModal);
+      }
+
       const currentCard = state.jobList[state.currentIndex];
       currentCard.scrollIntoView({ behavior: "smooth", block: "center" });
       currentCard.click();
@@ -6015,17 +6021,208 @@
       }
     },
 
-    async handleGreetingModal() {
-      await this.humanDelay(CONFIG.OPERATION_INTERVAL * 3);
-
-      const btn = [
-        ...document.querySelectorAll(".default-btn.cancel-btn"),
-      ].find((b) => b.textContent.trim() === "留在此页");
-
-      if (btn) {
-        btn.click();
-        await this.humanDelay(CONFIG.OPERATION_INTERVAL * 1.6);
+    _isElementVisible(el) {
+      if (!el || !el.isConnected) return false;
+      try {
+        const style = window.getComputedStyle(el);
+        if (
+          style.display === "none" ||
+          style.visibility === "hidden" ||
+          Number(style.opacity) === 0
+        ) {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      } catch (_) {
+        return false;
       }
+    },
+
+    /**
+     * 查找当前屏幕上真实可见的「留在此页」按钮（兼容 BOSS 多版本弹窗 DOM，跳过隐藏旧弹窗）
+     * @returns {{ button: Element, dialog: Element|null, isCloseFallback: boolean } | null}
+     */
+    _findVisibleGreetingStayTarget() {
+      const ownPanelSelector =
+        "#boss-pro-panel, #boss-settings-dialog, #boss-delivered-dialog";
+      const stayTextPattern = /^(留在此页|留在当前页|继续浏览|留在当前页面)$/;
+
+      const dialogSelectors = [
+        ".greet-boss-dialog",
+        ".dialog-wrap",
+        ".boss-popup__wrapper",
+        ".boss-layer__wrapper",
+        ".dialog-container",
+        "[class*='greet-boss']",
+        "[class*='dialog-wrap']",
+        "[class*='popup-wrapper']",
+      ].join(",");
+
+      // 1. 优先在当前可见的弹窗容器内查找「留在此页」按钮
+      const dialogs = Array.from(document.querySelectorAll(dialogSelectors)).filter(
+        (d) => !d.closest(ownPanelSelector) && this._isElementVisible(d)
+      );
+
+      for (const dialog of dialogs) {
+        const clickable = Array.from(
+          dialog.querySelectorAll(
+            ".default-btn.cancel-btn, .cancel-btn, .btn-cancel, .btn-outline, a, button, [role='button'], span"
+          )
+        );
+        const exact = clickable.find((el) => {
+          if (el.closest(ownPanelSelector) || !this._isElementVisible(el)) {
+            return false;
+          }
+          const text = (el.textContent || "").replace(/\s+/g, "").trim();
+          return stayTextPattern.test(text);
+        });
+        if (exact) {
+          return { button: exact, dialog, isCloseFallback: false };
+        }
+      }
+
+      // 2. 全局兜底：不限定父容器，匹配所有可见的按钮/链接
+      const globalCandidates = Array.from(
+        document.querySelectorAll(
+          ".default-btn.cancel-btn, .cancel-btn, .btn-cancel, .btn-outline, a.default-btn, button.default-btn, a, button"
+        )
+      );
+      for (const el of globalCandidates) {
+        if (el.closest(ownPanelSelector) || !this._isElementVisible(el)) continue;
+        const text = (el.textContent || "").replace(/\s+/g, "").trim();
+        if (stayTextPattern.test(text)) {
+          return {
+            button: el,
+            dialog: el.closest(dialogSelectors) || null,
+            isCloseFallback: false,
+          };
+        }
+      }
+
+      // 3. 兜底关闭按钮：仅当可见弹窗明确是沟通成功提示框时点击右上角关闭图标
+      for (const dialog of dialogs) {
+        const dialogText = (dialog.textContent || "").replace(/\s+/g, " ").trim();
+        if (/已向.*发送|立即沟通|继续沟通|去聊天|沟通已发起/.test(dialogText)) {
+          const closeBtn = Array.from(
+            dialog.querySelectorAll(
+              ".icon-close, .close, .boss-popup__close, .dialog-close, [class*='close']"
+            )
+          ).find((el) => this._isElementVisible(el));
+          if (closeBtn) {
+            return { button: closeBtn, dialog, isCloseFallback: true };
+          }
+        }
+      }
+
+      return null;
+    },
+
+    /**
+     * 尝试多种点击方式关闭「留在此页」弹窗，并验证是否真正消失，避免一直悬停
+     */
+    async _dismissGreetingModalTarget(target) {
+      if (!target || !target.button) return false;
+      const btn = target.button;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (!this._isElementVisible(btn)) return true;
+
+        try {
+          if (attempt === 0) {
+            btn.click();
+          } else if (attempt === 1) {
+            await this.simulateClick(btn);
+          } else {
+            const parentClickable = btn.closest(
+              "a, button, .cancel-btn, .default-btn"
+            );
+            if (parentClickable && parentClickable !== btn) {
+              parentClickable.click();
+            } else {
+              btn.click();
+            }
+          }
+          if (typeof btn.blur === "function") btn.blur();
+          btn.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
+        } catch (_) {}
+
+        await this.delay(380);
+        if (!this._isElementVisible(btn)) {
+          return true;
+        }
+      }
+
+      // 按钮点击仍未关闭时，兜底点同弹窗右上角关闭按钮或派发 Escape
+      if (target.dialog && !target.isCloseFallback) {
+        const closeBtn = Array.from(
+          target.dialog.querySelectorAll(
+            ".icon-close, .close, .boss-popup__close, .dialog-close, [class*='close']"
+          )
+        ).find((el) => this._isElementVisible(el));
+        if (closeBtn) {
+          closeBtn.click();
+          await this.delay(350);
+          if (!this._isElementVisible(target.dialog)) return true;
+        }
+      }
+
+      try {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            code: "Escape",
+            keyCode: 27,
+            which: 27,
+            bubbles: true,
+          })
+        );
+        await this.delay(250);
+      } catch (_) {}
+
+      return !this._isElementVisible(btn);
+    },
+
+    /**
+     * 轮询等待「留在此页」弹窗出现并立即拟人点击关闭（最多等待 6 秒，避免死等或漏检）
+     */
+    async handleGreetingModal(maxWaitMs = 6000) {
+      const startTime = Date.now();
+      const pollInterval = 250;
+
+      while (Date.now() - startTime < maxWaitMs) {
+        if (!state.isRunning) return false;
+
+        // 遇到平台上限或安全验证弹窗时立刻退出，交由风控检测处理
+        if (this.detectRiskOrLimitModal().hit) {
+          return false;
+        }
+
+        const target = this._findVisibleGreetingStayTarget();
+        if (target) {
+          await this.humanDelay(480);
+          const closed = await this._dismissGreetingModalTarget(target);
+          if (closed) {
+            await this.humanDelay(CONFIG.OPERATION_INTERVAL * 0.9);
+            return true;
+          }
+          this.log("检测到「留在此页」弹窗但未能自动关闭，将在下一轮重试", "warn");
+          return false;
+        }
+
+        // 若已等待超过 1.8 秒且沟通按钮已变为「继续沟通」（静默成功无弹窗），提前结束
+        if (Date.now() - startTime >= 1800) {
+          const chatBtn = document.querySelector("a.op-btn-chat");
+          if (chatBtn && chatBtn.textContent.trim() === "继续沟通") {
+            await this.humanDelay(CONFIG.OPERATION_INTERVAL * 0.6);
+            return true;
+          }
+        }
+
+        await this.delay(pollInterval);
+      }
+
+      return false;
     },
 
     async handleChatPage() {
