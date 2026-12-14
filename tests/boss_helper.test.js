@@ -19,6 +19,7 @@ const {
   state,
   parseKeywords,
   matchKeywords,
+  SalaryFontDecoder,
   parseSalaryDetail,
   evaluateSalary,
   DOMCache,
@@ -83,6 +84,7 @@ function resetWorld(opts = {}) {
   state.locationKeywords = [];
   state.salaryMin = 0;
   state.salaryMax = 0;
+  state.salaryHardMax = 0;
   state.salaryExcludeFloorAtMax = true;
   state.salaryAllowUnparsed = true;
   state.includeKeywordMatchMode = "any";
@@ -2084,6 +2086,225 @@ test("【S】均衡版 5 条自定义消息强事务：必须全部发完并确�
     assert.equal(ChatSessionManager.findSession({ uid: "uTx2" }).introSentCount, 5);
   } finally {
     env.openChat = origOpenChat;
+    stopRun();
+  }
+});
+
+// ============================================================
+// 【B+】薪资加密字体解码 + 顶薪硬封顶 + 右侧详情薪资隔离
+// ============================================================
+
+test("【B】BOSS 加密字体解码 + 岗位最高薪资封顶（salaryHardMax）严控 20-40K / 40-70K 不误投", () => {
+  // BOSS 经典私用区码点：\uE031=0, \uE032=1, \uE033=2, \uE034=3, \uE035=4, \uE036=5, \uE037=6, \uE038=7, \uE039=8, \uE03A=9
+  const enc40to70 = "\uE035\uE031-\uE038\uE031K"; // 40-70K
+  const enc20to40 = "\uE033\uE031-\uE035\uE031K"; // 20-40K
+  const enc10to15 = "\uE032\uE031-\uE032\uE036K·\uE032\uE035薪"; // 10-15K·14薪
+
+  const dec40 = SalaryFontDecoder.decode(enc40to70);
+  assert.equal(dec40.decoded, true);
+  assert.equal(dec40.text, "40-70K");
+
+  const parsed40 = parseSalaryDetail(enc40to70);
+  assert.deepEqual(parsed40.range, { min: 40, max: 70 });
+  assert.equal(parsed40.fontDecoded, true);
+
+  const parsed10 = parseSalaryDetail(enc10to15);
+  assert.deepEqual(parsed10.range, { min: 10, max: 15 });
+
+  // 场景 1：期望 8~15K，顶薪封顶 20K
+  state.salaryMin = 8;
+  state.salaryMax = 15;
+  state.salaryHardMax = 20;
+  state.salaryExcludeFloorAtMax = true;
+  state.salaryAllowUnparsed = true;
+  try {
+    assert.equal(evaluateSalary("10-18K").pass, true, "10-18K 落入期望且顶薪≤20K 放行");
+    assert.equal(evaluateSalary(enc10to15).pass, true, "加密字体 10-15K·14薪 放行");
+    assert.equal(evaluateSalary("12-30K").pass, false, "12-30K 顶薪超 20K 封顶拦截");
+    assert.equal(evaluateSalary("12-30K").reason, "above_hard_max");
+    assert.equal(evaluateSalary("14-40K").pass, false, "14-40K 顶薪超 20K 封顶拦截");
+    assert.equal(evaluateSalary("20-40K").pass, false, "20-40K 坚决不投");
+    assert.equal(evaluateSalary("40-70K").pass, false, "40-70K 坚决不投");
+    assert.equal(evaluateSalary(enc20to40).pass, false, "加密字体 20-40K 坚决不投");
+    assert.equal(evaluateSalary(enc40to70).pass, false, "加密字体 40-70K 坚决不投");
+
+    // 场景 2：只设置「岗位最高不超过 20K」，不填期望上下限
+    state.salaryMin = 0;
+    state.salaryMax = 0;
+    state.salaryHardMax = 20;
+    assert.equal(evaluateSalary("10-20K").pass, true);
+    assert.equal(evaluateSalary("15-25K").pass, false);
+    assert.equal(evaluateSalary("15-25K").reason, "above_hard_max");
+    assert.equal(evaluateSalary(enc40to70).pass, false);
+  } finally {
+    state.salaryMin = 0;
+    state.salaryMax = 0;
+    state.salaryHardMax = 0;
+  }
+});
+
+test("【B】Core.getDetailSalaryInfo 精准读取右侧详情薪资，绝不误抓左侧第一张卡片的 .salary", () => {
+  const doc = env.document;
+  doc.body.textContent = "";
+
+  // 左侧第 1 张卡片（低薪 10-15K）
+  const ul = env._el("ul", { class: "job-list-box" }, doc.body);
+  const card1 = env._el("li", { class: "job-card-box" }, ul);
+  const s1 = env._el("span", { class: "salary" }, card1);
+  s1.textContent = "10-15K";
+
+  // 右侧当前选中详情面板（加密字体 40-70K）
+  const detail = env._el("div", { class: "job-detail-box" }, doc.body);
+  const detailHeader = env._el("div", { class: "job-detail-header" }, detail);
+  const ds = env._el("span", { class: "salary" }, detailHeader);
+  ds.textContent = "\uE035\uE031-\uE038\uE031K"; // 40-70K
+
+  const cardInfo = Core.getCardSalaryInfo(card1);
+  assert.equal(cardInfo.text, "10-15K");
+
+  const detailInfo = Core.getDetailSalaryInfo();
+  assert.equal(detailInfo.element, ds, "必须命中右侧详情节点，绝不能抓左侧卡片");
+  assert.equal(Core.getSalary(), "40-70K", "Core.getSalary 必须解码并返回右侧真实 40-70K");
+
+  state.salaryMin = 8;
+  state.salaryMax = 15;
+  state.salaryHardMax = 20;
+  try {
+    const evalRes = evaluateSalary(detailInfo.text, detailInfo.element);
+    assert.equal(evalRes.pass, false, "详情 40-70K 必须被拦截");
+  } finally {
+    state.salaryMin = 0;
+    state.salaryMax = 0;
+    state.salaryHardMax = 0;
+  }
+});
+
+// ============================================================
+// 【T】左侧列表视觉打标 + 防预览回马枪 + 顶部最新消息抢占
+// ============================================================
+
+test("【T】左侧列表视觉打标（✅ 已发模板 / 🚫 已拒绝 / 👋 HR发起）且发完后绝不因自身预览变动回马枪重扫", async () => {
+  resetWorld({
+    chats: [
+      {
+        uid: "uM1",
+        hrName: "打标HR甲",
+        company: "甲司",
+        jobTitle: "前端开发",
+        messages: [{ side: "myself", text: "你好，对岗位感兴趣" }],
+      },
+      {
+        uid: "uM2",
+        hrName: "打标HR乙",
+        company: "乙司",
+        jobTitle: "后端开发",
+        messages: [
+          { side: "myself", text: "你好" },
+          { side: "friend", text: "不好意思，不太合适" },
+        ],
+      },
+      {
+        uid: "uM3",
+        hrName: "打标HR丙",
+        company: "丙司",
+        jobTitle: "测试开发",
+        messages: [{ side: "friend", text: "您好，我们这边招测试" }],
+      },
+    ],
+    activeUid: "uM1",
+  });
+
+  state.settings.chatSpeedMode = "fast";
+  const rSess = ChatSessionManager.getOrCreate(baseInfo("uM2", "打标HR乙", "乙司", "后端开发"));
+  ChatSessionManager.markRejected(rSess.key, "不太合适", "");
+  const hSess = ChatSessionManager.getOrCreate(baseInfo("uM3", "打标HR丙", "丙司", "测试开发"));
+  ChatSessionManager.markInitiator(hSess.key, "hr");
+
+  const token = startRun();
+  try {
+    await Core.runNewOnlyCycle(token);
+    assert.deepEqual(env.getSentTexts("uM1"), [G1, G2]);
+
+    // 校验左侧列表 DOM 视觉标记徽章
+    const li1 = env._liByUid.get("uM1");
+    const li2 = env._liByUid.get("uM2");
+    const li3 = env._liByUid.get("uM3");
+    assert.equal(li1.getAttribute("data-bh-mark"), "intro");
+    assert.ok(li1.querySelector(".bh-session-badge").textContent.includes("已发模板"));
+    assert.equal(li2.getAttribute("data-bh-mark"), "rejected");
+    assert.ok(li2.querySelector(".bh-session-badge").textContent.includes("已拒绝"));
+    assert.equal(li3.getAttribute("data-bh-mark"), "hr_init");
+    assert.ok(li3.querySelector(".bh-session-badge").textContent.includes("HR发起"));
+
+    // 模拟 BOSS 异步把 uM1 左侧列表预览刷新成了我方刚发出的第 2 条模板 G2
+    env.setLastMsg("uM1", G2);
+    const clicksBefore = env.getClicks("uM1", "open_chat").length;
+
+    // 下一轮仅新消息 & 轮询预过滤都不应再回点 uM1
+    const uM1Item = Core.getChatListItems().find((i) => i.uid === "uM1");
+    assert.equal(Core._shouldInspectInPoll(uM1Item).inspect, false, "自身发出模板引起的预览变化绝不触发回马枪");
+    await Core.runNewOnlyCycle(token);
+    assert.equal(env.getClicks("uM1", "open_chat").length, clicksBefore, "已发模板会话零回点");
+  } finally {
+    state.settings.chatSpeedMode = "balanced";
+    stopRun();
+  }
+});
+
+test("【T】仅新消息首轮不扫陈年老列表（限顶部 5 条）且顶部新消息到达立即抢占优先处理", async () => {
+  const initialChats = Array.from({ length: 8 }, (_, idx) => ({
+    uid: `uOld${idx + 1}`,
+    hrName: `老会话${idx + 1}`,
+    company: `老公司${idx + 1}`,
+    jobTitle: "前端工程师",
+    messages: [{ side: "myself", text: "你好" }],
+  }));
+
+  resetWorld({
+    chats: initialChats,
+    activeUid: "uOld1",
+  });
+  state.settings.chatSpeedMode = "fast";
+
+  // 在处理完第 1 个激活会话后、准备处理第 2 个老会话之前，往列表顶部注入一个全新会话 uBrandNew
+  let injectedNew = false;
+  const origSwitch = Core.switchToChatItem.bind(Core);
+  Core.switchToChatItem = async (item, tk) => {
+    const ok = await origSwitch(item, tk);
+    if (ok && !injectedNew && item.uid === "uOld2") {
+      injectedNew = true;
+      const newChat = {
+        uid: "uBrandNew",
+        hrName: "最新顶置HR",
+        company: "新星科技",
+        jobTitle: "全栈开发",
+        messages: [{ side: "myself", text: "您好，我刚给您打招呼" }],
+      };
+      const all = [newChat, ...Array.from(env.chats.values())];
+      env.chats.clear();
+      for (const c of all) env.chats.set(c.uid, c);
+      env.buildChatPage("uOld2");
+    }
+    return ok;
+  };
+
+  const token = startRun();
+  try {
+    // 第 1 轮：处理 uOld1 -> uOld2 时触发顶部新会话注入，应立刻抢占中断，不扫后面的 uOld3~uOld8！
+    await Core.runNewOnlyCycle(token);
+    assert.equal(injectedNew, true);
+    assert.equal(env.getClicks("uOld6", "open_chat").length, 0, "第 6~8 条陈年老会话绝不应在首轮被点击");
+    assert.equal(env.getClicks("uOld7", "open_chat").length, 0);
+    assert.equal(env.getClicks("uOld8", "open_chat").length, 0);
+    assert.equal(env.getSentTexts("uOld3").length, 0, "顶部新消息抢占后应立即停止继续扫老会话 uOld3");
+
+    // 紧接着下一轮立即优先处理刚刚冒到顶部的 uBrandNew！
+    await Core.runNewOnlyCycle(token);
+    assert.deepEqual(env.getSentTexts("uBrandNew"), [G1, G2], "顶部最新消息第一时间被优先补发模板");
+    assert.equal(ChatSessionManager.findSession({ uid: "uBrandNew" }).introSent, true);
+  } finally {
+    Core.switchToChatItem = origSwitch;
+    state.settings.chatSpeedMode = "balanced";
     stopRun();
   }
 });

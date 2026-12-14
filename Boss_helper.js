@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BOSS海投助手 · 个人版
 // @namespace    https://github.com/Yangheyu123/boss-job-helper
-// @version      2.1.0
-// @description  BOSS直聘个人定制海投工具：一线优先多选城市、精准薪资区间过滤、防风控与智能聊天状态机（防重发/拒绝静默/求简历自动发）
+// @version      2.1.1
+// @description  BOSS直聘个人定制海投工具：一线优先多选城市、薪资字体自动解码与顶薪封顶过滤、防风控与强事务智能聊天状态机（防重发/拒绝静默/求简历自动发）
 // @author       BOSS海投助手 · 个人版
 // @match        https://www.zhipin.com/web/*
 // @match        https://www.zhipin.com/*
@@ -263,9 +263,10 @@
     excludeKeywords: [],
     locationKeywords: [],
     // 期望薪资区间（K/月），0=不限
-    // 规则：岗位薪资触及期望下限(max >= salaryMin)，且当启用「排除底薪≥上限」时，要求岗位底薪 < salaryMax（固定薪资=salaryMax除外）
+    // 规则：岗位薪资触及期望下限(max >= salaryMin)，启用「排除底薪≥上限」时要求底薪 < salaryMax（固定薪资=salaryMax除外），且启用「岗位最高不超过」时要求顶薪 <= salaryHardMax
     salaryMin: 0,
     salaryMax: 0,
+    salaryHardMax: 0,
     salaryExcludeFloorAtMax: getStoredJSON("salaryExcludeFloorAtMax", true),
     salaryAllowUnparsed: getStoredJSON("salaryAllowUnparsed", true),
     includeKeywordMatchMode:
@@ -405,6 +406,7 @@
     cityTagsContainer: null,
     salaryMinInput: null,
     salaryMaxInput: null,
+    salaryHardMaxInput: null,
     salaryExcludeFloorCheckbox: null,
     salaryAllowUnparsedCheckbox: null,
     includeMatchModeSelector: null,
@@ -495,25 +497,331 @@
   }
 
   /**
+   * BOSS 直聘薪资私用区字体解码器（三层递进策略）：
+   * 1. Vue 组件明文属性直读（无 PUA 字符且含数字时直接采用）
+   * 2. 浏览器离屏 Canvas 16×16 字形相似度矩阵解码（自动检测未加载豆腐块，抗动态乱序码点）
+   * 3. BOSS 经典 PUA 码点表兜底（仅限定 \uE031~\uE03A -> 0~9，绝不对未知私用区字符瞎猜）
+   */
+  const SalaryFontDecoder = {
+    CLASSIC_BASE: 0xe031,
+    _stdTemplates: null,
+    _fontMapCache: new Map(),
+
+    hasPuaChars(text) {
+      return /[\uE000-\uF8FF]/.test(String(text || ""));
+    },
+
+    _readPlainSalaryFromVue(element) {
+      if (!element) return "";
+      let cur = element;
+      for (let depth = 0; depth < 6 && cur; depth++) {
+        try {
+          const candidates = [];
+          const v2 = cur.__vue__;
+          if (v2) {
+            candidates.push(
+              v2.salaryDesc,
+              v2.salary,
+              v2.jobInfo?.salaryDesc,
+              v2.job?.salaryDesc,
+              v2.data?.salaryDesc,
+              v2.item?.salaryDesc,
+              v2.$props?.data?.salaryDesc,
+              v2.$props?.jobInfo?.salaryDesc
+            );
+          }
+          const v3 = cur.__vueParentComponent;
+          if (v3 && v3.props) {
+            candidates.push(
+              v3.props.salaryDesc,
+              v3.props.data?.salaryDesc,
+              v3.props.jobInfo?.salaryDesc,
+              v3.props.item?.salaryDesc
+            );
+          }
+          if (cur.dataset && cur.dataset.salary) {
+            candidates.push(cur.dataset.salary);
+          }
+          for (const val of candidates) {
+            if (typeof val === "string") {
+              const s = val.trim();
+              if (s && !this.hasPuaChars(s) && /\d|面议/.test(s)) {
+                return s;
+              }
+            }
+          }
+        } catch (_) {}
+        cur = cur.parentElement;
+      }
+      return "";
+    },
+
+    _renderGlyphVector(ch, fontFamily) {
+      try {
+        if (typeof document === "undefined" || typeof document.createElement !== "function") {
+          return null;
+        }
+        const canvas = document.createElement("canvas");
+        if (!canvas || typeof canvas.getContext !== "function") return null;
+        const size = 48;
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return null;
+
+        ctx.clearRect(0, 0, size, size);
+        ctx.fillStyle = "#000000";
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "center";
+        ctx.font = `32px ${fontFamily}`;
+        ctx.fillText(ch, size / 2, size / 2);
+
+        const img = ctx.getImageData(0, 0, size, size).data;
+        let minX = size;
+        let minY = size;
+        let maxX = -1;
+        let maxY = -1;
+        for (let y = 0; y < size; y++) {
+          for (let x = 0; x < size; x++) {
+            const alpha = img[(y * size + x) * 4 + 3];
+            if (alpha > 20) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        if (maxX < minX || maxY < minY) return null;
+
+        const bw = maxX - minX + 1;
+        const bh = maxY - minY + 1;
+        const grid = 16;
+        const vec = new Float32Array(grid * grid);
+        for (let gy = 0; gy < grid; gy++) {
+          const sy = minY + Math.min(bh - 1, Math.floor((gy * bh) / grid));
+          for (let gx = 0; gx < grid; gx++) {
+            const sx = minX + Math.min(bw - 1, Math.floor((gx * bw) / grid));
+            vec[gy * grid + gx] = img[(sy * size + sx) * 4 + 3] / 255;
+          }
+        }
+        return vec;
+      } catch (_) {
+        return null;
+      }
+    },
+
+    _cosineSimilarity(a, b) {
+      if (!a || !b || a.length !== b.length) return 0;
+      let dot = 0;
+      let na = 0;
+      let nb = 0;
+      for (let i = 0; i < a.length; i++) {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+      }
+      if (na <= 0 || nb <= 0) return 0;
+      return dot / (Math.sqrt(na) * Math.sqrt(nb));
+    },
+
+    _getStandardDigitTemplates() {
+      if (this._stdTemplates) return this._stdTemplates;
+      const templates = [];
+      const stdFont = 'Arial, "PingFang SC", "Microsoft YaHei", sans-serif';
+      for (let d = 0; d <= 9; d++) {
+        const v = this._renderGlyphVector(String(d), stdFont);
+        if (!v) return null;
+        templates.push(v);
+      }
+      this._stdTemplates = templates;
+      return templates;
+    },
+
+    _resolveCanvasFontMap(fontFamily, baseCode) {
+      const cleanFont = String(fontFamily || "").trim();
+      if (!cleanFont) return null;
+      const cacheKey = `${cleanFont}|${baseCode}`;
+      if (this._fontMapCache.has(cacheKey)) {
+        return this._fontMapCache.get(cacheKey);
+      }
+
+      const stdTemplates = this._getStandardDigitTemplates();
+      if (!stdTemplates) return null;
+
+      const glyphs = [];
+      for (let i = 0; i < 10; i++) {
+        const v = this._renderGlyphVector(String.fromCharCode(baseCode + i), cleanFont);
+        if (!v) {
+          this._fontMapCache.set(cacheKey, null);
+          return null;
+        }
+        glyphs.push(v);
+      }
+
+      // 豆腐块检测：若字体未加载，不同 PUA 字符会渲染为完全一致的缺失方框，立即放弃
+      let identicalPairs = 0;
+      for (let i = 0; i < 9; i++) {
+        if (this._cosineSimilarity(glyphs[i], glyphs[i + 1]) > 0.995) {
+          identicalPairs++;
+        }
+      }
+      if (identicalPairs >= 3) {
+        return null;
+      }
+
+      const sim = Array.from({ length: 10 }, (_, i) =>
+        Array.from({ length: 10 }, (_, d) =>
+          this._cosineSimilarity(glyphs[i], stdTemplates[d])
+        )
+      );
+
+      // 优先检查顺序映射（0..9）的对角线均值
+      let diagSum = 0;
+      let diagMin = 1;
+      for (let i = 0; i < 10; i++) {
+        diagSum += sim[i][i];
+        if (sim[i][i] < diagMin) diagMin = sim[i][i];
+      }
+      const diagAvg = diagSum / 10;
+
+      // 贪心最大权双射匹配（兼容动态打乱码点）
+      const pairs = [];
+      for (let i = 0; i < 10; i++) {
+        for (let d = 0; d < 10; d++) {
+          pairs.push({ i, d, score: sim[i][d] });
+        }
+      }
+      pairs.sort((a, b) => b.score - a.score);
+      const usedRow = new Set();
+      const usedCol = new Set();
+      const greedyAssign = new Array(10).fill(-1);
+      let greedySum = 0;
+      let greedyMin = 1;
+      for (const p of pairs) {
+        if (usedRow.has(p.i) || usedCol.has(p.d)) continue;
+        usedRow.add(p.i);
+        usedCol.add(p.d);
+        greedyAssign[p.i] = p.d;
+        greedySum += p.score;
+        if (p.score < greedyMin) greedyMin = p.score;
+        if (usedRow.size === 10) break;
+      }
+      const greedyAvg = greedySum / 10;
+
+      let chosen = null;
+      if (diagAvg >= 0.72 && diagMin >= 0.58 && diagAvg >= greedyAvg - 0.03) {
+        chosen = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+      } else if (usedRow.size === 10 && greedyAvg >= 0.72 && greedyMin >= 0.58) {
+        chosen = greedyAssign;
+      }
+
+      if (!chosen) {
+        this._fontMapCache.set(cacheKey, null);
+        return null;
+      }
+
+      const map = new Map();
+      for (let i = 0; i < 10; i++) {
+        map.set(String.fromCharCode(baseCode + i), String(chosen[i]));
+      }
+      this._fontMapCache.set(cacheKey, map);
+      return map;
+    },
+
+    /**
+     * 解码可能含 BOSS 私有字体的薪资文本
+     * @returns {{ text: string, decoded: boolean, method: string }}
+     */
+    decode(rawText, element = null) {
+      const raw = String(rawText || "").trim();
+      if (!raw || !this.hasPuaChars(raw)) {
+        return { text: raw, decoded: false, method: "plain" };
+      }
+
+      // 第 1 层：Vue 组件实例明文数据
+      if (element) {
+        const vuePlain = this._readPlainSalaryFromVue(element);
+        if (vuePlain) {
+          return { text: vuePlain, decoded: true, method: "vue" };
+        }
+      }
+
+      const puaCodes = [];
+      for (const ch of raw) {
+        const cp = ch.charCodeAt(0);
+        if (cp >= 0xe000 && cp <= 0xf8ff) {
+          puaCodes.push(cp);
+        }
+      }
+      const allClassicBossPua =
+        puaCodes.length > 0 &&
+        puaCodes.every((cp) => cp >= this.CLASSIC_BASE && cp <= this.CLASSIC_BASE + 9);
+
+      // 第 2 层：浏览器离屏 Canvas 实时字形比对（抗动态码点重排）
+      if (element && allClassicBossPua) {
+        try {
+          const style = window.getComputedStyle(element);
+          const fontFamily = style && style.fontFamily ? style.fontFamily : "";
+          const fontMap = this._resolveCanvasFontMap(fontFamily, this.CLASSIC_BASE);
+          if (fontMap) {
+            const decoded = raw.replace(/[\uE000-\uF8FF]/g, (c) => fontMap.get(c) || c);
+            if (!this.hasPuaChars(decoded)) {
+              return { text: decoded, decoded: true, method: "canvas" };
+            }
+          }
+        } catch (_) {}
+      }
+
+      // 第 3 层：BOSS 经典固定码点表（\uE031~\uE03A -> 0~9）
+      if (allClassicBossPua) {
+        const decoded = raw.replace(/[\uE031-\uE03A]/g, (c) =>
+          String(c.charCodeAt(0) - this.CLASSIC_BASE)
+        );
+        if (!this.hasPuaChars(decoded) && /[0-9]/.test(decoded)) {
+          return { text: decoded, decoded: true, method: "boss_pua_table" };
+        }
+      }
+
+      return { text: raw, decoded: false, method: "failed" };
+    },
+  };
+
+  /**
    * 详细解析 BOSS 直聘薪资文本（统一换算为 K/月）
    * 支持：8-12K、8~12K·14薪、1.2-2万、6-8千、6000-8000元/月、12-20万/年、单值 10K 等
-   * 同时识别面议、日薪/时薪/周薪及私用区字体反爬字符。
-   * @returns {{ range: {min:number, max:number}|null, reason: string }}
+   * 自动解码 BOSS 私有字体（\uE031~\uE03A 或 Canvas 动态字形），同时识别面议、日薪/时薪/周薪及未知字体反爬字符。
+   * @returns {{ range: {min:number, max:number}|null, reason: string, decodedText?: string, fontDecoded?: boolean, decodeMethod?: string }}
    */
-  function parseSalaryDetail(text) {
+  function parseSalaryDetail(text, element = null) {
     const raw = String(text || "").trim();
-    if (!raw) return { range: null, reason: "empty" };
-    if (/[\uE000-\uF8FF]/.test(raw)) {
-      return { range: null, reason: "font_obfuscated" };
+    if (!raw) return { range: null, reason: "empty", decodedText: "" };
+
+    const dec = SalaryFontDecoder.decode(raw, element);
+    const workRaw = dec.text;
+    if (/[\uE000-\uF8FF]/.test(workRaw)) {
+      return {
+        range: null,
+        reason: "font_obfuscated",
+        decodedText: workRaw,
+        fontDecoded: false,
+        decodeMethod: dec.method,
+      };
     }
 
-    const t = raw.replace(/\s+/g, "");
-    if (/面议|薪资面议/.test(t)) return { range: null, reason: "negotiable" };
-    if (/元\/天|元\/日|\/天|\/日|日结/.test(t)) {
-      return { range: null, reason: "daily" };
+    const t = workRaw.replace(/\s+/g, "");
+    if (/面议|薪资面议/.test(t)) {
+      return { range: null, reason: "negotiable", decodedText: workRaw, fontDecoded: dec.decoded };
     }
-    if (/元\/时|\/小时|时薪/.test(t)) return { range: null, reason: "hourly" };
-    if (/元\/周|\/周/.test(t)) return { range: null, reason: "weekly" };
+    if (/元\/天|元\/日|\/天|\/日|日结/.test(t)) {
+      return { range: null, reason: "daily", decodedText: workRaw, fontDecoded: dec.decoded };
+    }
+    if (/元\/时|\/小时|时薪/.test(t)) {
+      return { range: null, reason: "hourly", decodedText: workRaw, fontDecoded: dec.decoded };
+    }
+    if (/元\/周|\/周/.test(t)) {
+      return { range: null, reason: "weekly", decodedText: workRaw, fontDecoded: dec.decoded };
+    }
 
     const num = "([0-9]+(?:\\.[0-9]+)?)";
     const sep = "[-~～–—至]";
@@ -527,6 +835,9 @@
           max: Math.round(hi * 100) / 100,
         },
         reason: "ok",
+        decodedText: workRaw,
+        fontDecoded: dec.decoded,
+        decodeMethod: dec.method,
       };
     };
 
@@ -588,27 +899,29 @@
   }
 
   /**
-   * 评估岗位薪资是否满足期望区间配置。
-   * 例如期望 8~12K，默认开启「排除底薪≥上限」时：
-   * - 6-8K：max(8) >= 8 且 min(6) < 12 -> 通过（触及 8K）
-   * - 10-15K：max(15) >= 8 且 min(10) < 12 -> 通过（12K 在区间内）
-   * - 12-18K：min(12) 不小于 12 -> 跳过（底薪已是 12K，高一档）
-   * - 12-12K：固定 12K -> 通过（不误杀）
+   * 评估岗位薪资是否满足期望区间 + 岗位顶薪封顶配置。
+   * 三道防线：
+   * 1. 期望下限 salaryMin：岗位顶薪 pMax >= salaryMin（过滤太低岗位）
+   * 2. 期望上限 salaryMax：默认「排除底薪≥上限」时要求 pMin < salaryMax（固定薪资=salaryMax不误杀），直接拦掉 20-40K / 40-70K 等高档位岗位
+   * 3. 岗位顶薪封顶 salaryHardMax：硬性要求岗位标示最高薪资 pMax <= salaryHardMax（例如填 20K 时，连 12-30K / 15-40K / 20-40K / 40-70K 统统拦截）
    */
-  function evaluateSalary(salaryText) {
+  function evaluateSalary(salaryText, element = null) {
     const min = Number(state.salaryMin) || 0;
     const max = Number(state.salaryMax) || 0;
-    if (min <= 0 && max <= 0) {
+    const hardMax = Number(state.salaryHardMax) || 0;
+    if (min <= 0 && max <= 0 && hardMax <= 0) {
       return { pass: true, parsed: true, reason: "no_limit", range: null };
     }
 
-    const detail = parseSalaryDetail(salaryText);
+    const detail = parseSalaryDetail(salaryText, element);
     if (!detail.range) {
       return {
         pass: Boolean(state.salaryAllowUnparsed),
         parsed: false,
         reason: detail.reason,
         range: null,
+        decodedText: detail.decodedText || String(salaryText || "").trim(),
+        fontDecoded: Boolean(detail.fontDecoded),
       };
     }
 
@@ -622,17 +935,27 @@
         upperOk = pMin <= max;
       }
     }
+    const hardMaxOk = hardMax <= 0 || pMax <= hardMax;
+
+    const pass = lowerOk && upperOk && hardMaxOk;
+    let reason = "matched";
+    if (!lowerOk) reason = "below_min";
+    else if (!hardMaxOk && !upperOk) reason = "above_max";
+    else if (!upperOk) reason = "above_max";
+    else if (!hardMaxOk) reason = "above_hard_max";
 
     return {
-      pass: lowerOk && upperOk,
+      pass,
       parsed: true,
-      reason: lowerOk && upperOk ? "matched" : !lowerOk ? "below_min" : "above_max",
+      reason,
       range: detail.range,
+      decodedText: detail.decodedText || String(salaryText || "").trim(),
+      fontDecoded: Boolean(detail.fontDecoded),
     };
   }
 
-  function isSalaryInRange(salaryText) {
-    return evaluateSalary(salaryText).pass;
+  function isSalaryInRange(salaryText, element = null) {
+    return evaluateSalary(salaryText, element).pass;
   }
 
   class ErrorHandler {
@@ -1343,6 +1666,7 @@
           locationKeywords: state.locationKeywords,
           salaryMin: state.salaryMin,
           salaryMax: state.salaryMax,
+          salaryHardMax: state.salaryHardMax,
           salaryExcludeFloorAtMax: state.salaryExcludeFloorAtMax,
           salaryAllowUnparsed: state.salaryAllowUnparsed,
           includeKeywordMatchMode: state.includeKeywordMatchMode,
@@ -1396,6 +1720,8 @@
 
         state.salaryMin = parseFloat(StorageManager.getItem("salaryMin", "0")) || 0;
         state.salaryMax = parseFloat(StorageManager.getItem("salaryMax", "0")) || 0;
+        state.salaryHardMax =
+          parseFloat(StorageManager.getItem("salaryHardMax", "0")) || 0;
         state.salaryExcludeFloorAtMax = getStoredJSON(
           "salaryExcludeFloorAtMax",
           true
@@ -4817,13 +5143,35 @@
 
       salaryRow.append(salaryMinInput, sepSpan, salaryMaxInput, unitSpan);
 
+      const hardMaxRow = document.createElement("div");
+      hardMaxRow.className = "bh-row";
+      const hardMaxLabel = document.createElement("span");
+      hardMaxLabel.textContent = "岗位最高不超过";
+      hardMaxLabel.style.cssText =
+        "font-size:12px;color:#475569;white-space:nowrap;";
+      const salaryHardMaxInput = document.createElement("input");
+      salaryHardMaxInput.id = "salary-hard-max-filter";
+      salaryHardMaxInput.type = "number";
+      salaryHardMaxInput.min = "0";
+      salaryHardMaxInput.step = "1";
+      salaryHardMaxInput.className = "bh-input";
+      salaryHardMaxInput.placeholder = "顶薪封顶 如 20（留空不限）";
+      salaryHardMaxInput.title =
+        "硬性限制岗位标示的最高薪资：如填 20，则 12-30K / 20-40K / 40-70K 均跳过不投";
+      salaryHardMaxInput.style.flex = "1";
+      const hardMaxUnit = document.createElement("span");
+      hardMaxUnit.textContent = "K";
+      hardMaxUnit.style.cssText =
+        "color:#475569;font-weight:600;font-size:12.5px;";
+      hardMaxRow.append(hardMaxLabel, salaryHardMaxInput, hardMaxUnit);
+
       const salaryChecks = document.createElement("div");
       salaryChecks.className = "bh-check-row";
 
       const excludeFloorLabel = document.createElement("label");
       excludeFloorLabel.className = "bh-check-label";
       excludeFloorLabel.title =
-        "例如期望 8~12K 时：接受 6-8K、10-15K，但排除底薪起步即 12K 的 12-18K / 12-20K";
+        "例如期望 8~12K 时：接受 6-8K、10-15K，但排除底薪起步即 12K 的 12-18K / 20-40K / 40-70K";
       const excludeFloorCb = document.createElement("input");
       excludeFloorCb.type = "checkbox";
       excludeFloorCb.id = "salary-exclude-floor";
@@ -4835,7 +5183,7 @@
       const allowUnparsedLabel = document.createElement("label");
       allowUnparsedLabel.className = "bh-check-label";
       allowUnparsedLabel.title =
-        "勾选则放行面议/日薪/加密字体岗位并在日志汇总；取消则直接跳过";
+        "已自动解码 BOSS 加密字体薪资；勾选仅放行面议/日薪/无法识别岗位，取消则全部跳过";
       const allowUnparsedCb = document.createElement("input");
       allowUnparsedCb.type = "checkbox";
       allowUnparsedCb.id = "salary-allow-unparsed";
@@ -4845,7 +5193,7 @@
       );
 
       salaryChecks.append(excludeFloorLabel, allowUnparsedLabel);
-      salaryCard.append(salaryRow, salaryChecks);
+      salaryCard.append(salaryRow, hardMaxRow, salaryChecks);
 
       // 绑定元素引用
       elements.includeInput = includeInput;
@@ -4853,6 +5201,7 @@
       elements.includeMatchModeSelector = includeModeSelect;
       elements.salaryMinInput = salaryMinInput;
       elements.salaryMaxInput = salaryMaxInput;
+      elements.salaryHardMaxInput = salaryHardMaxInput;
       elements.salaryExcludeFloorCheckbox = excludeFloorCb;
       elements.salaryAllowUnparsedCheckbox = allowUnparsedCb;
 
@@ -4865,6 +5214,10 @@
         );
         state.salaryMin = Math.max(0, parseFloat(salaryMinInput.value) || 0);
         state.salaryMax = Math.max(0, parseFloat(salaryMaxInput.value) || 0);
+        state.salaryHardMax = Math.max(
+          0,
+          parseFloat(salaryHardMaxInput.value) || 0
+        );
         state.salaryExcludeFloorAtMax = Boolean(excludeFloorCb.checked);
         state.salaryAllowUnparsed = Boolean(allowUnparsedCb.checked);
         this._autoSaveDebounced();
@@ -4875,6 +5228,7 @@
       includeModeSelect.addEventListener("change", syncKeywordAndSalary);
       salaryMinInput.addEventListener("input", syncKeywordAndSalary);
       salaryMaxInput.addEventListener("input", syncKeywordAndSalary);
+      salaryHardMaxInput.addEventListener("input", syncKeywordAndSalary);
       excludeFloorCb.addEventListener("change", syncKeywordAndSalary);
       allowUnparsedCb.addEventListener("change", syncKeywordAndSalary);
 
@@ -5167,6 +5521,10 @@
       }
       if (elements.salaryMaxInput) {
         elements.salaryMaxInput.value = state.salaryMax > 0 ? state.salaryMax : "";
+      }
+      if (elements.salaryHardMaxInput) {
+        elements.salaryHardMaxInput.value =
+          state.salaryHardMax > 0 ? state.salaryHardMax : "";
       }
       if (elements.salaryExcludeFloorCheckbox) {
         elements.salaryExcludeFloorCheckbox.checked = Boolean(
@@ -8026,6 +8384,7 @@
         let skippedExclude = 0;
         let skippedLocation = 0;
         let skippedSalary = 0;
+        let decodedFontSalaryCount = 0;
         let unparsedSalaryCount = 0;
         let fontObfuscatedCount = 0;
         let skippedHeadhunter = 0;
@@ -8079,13 +8438,11 @@
             return false;
           }
 
-          const cardSalaryText = (
-            card.querySelector(".salary")?.textContent ||
-            card.querySelector(".job-salary")?.textContent ||
-            card.querySelector(".salary-text")?.textContent ||
-            ""
-          ).trim();
-          const salaryEval = evaluateSalary(cardSalaryText);
+          const cardSalaryInfo = this.getCardSalaryInfo(card);
+          const salaryEval = evaluateSalary(cardSalaryInfo.text, cardSalaryInfo.element);
+          if (salaryEval.fontDecoded) {
+            decodedFontSalaryCount++;
+          }
           if (!salaryEval.parsed) {
             unparsedSalaryCount++;
             if (salaryEval.reason === "font_obfuscated") {
@@ -8139,11 +8496,19 @@
           state.jobList.length > 0 ? "success" : "warn"
         );
 
-        if (unparsedSalaryCount > 0 && (state.salaryMin > 0 || state.salaryMax > 0)) {
+        const hasSalaryLimit =
+          state.salaryMin > 0 || state.salaryMax > 0 || state.salaryHardMax > 0;
+        if (decodedFontSalaryCount > 0 && hasSalaryLimit) {
+          this.log(
+            `薪资加密字体已自动解码 ${decodedFontSalaryCount} 个职位并参与精准过滤`,
+            "success"
+          );
+        }
+        if (unparsedSalaryCount > 0 && hasSalaryLimit) {
           const policyText = state.salaryAllowUnparsed ? "默认放行" : "已跳过";
           const fontNote =
             fontObfuscatedCount > 0
-              ? `（含 ${fontObfuscatedCount} 个加密字体薪资）`
+              ? `（含 ${fontObfuscatedCount} 个未知加密字体薪资，建议取消「放行面议/未解析」严防漏投）`
               : "";
           this.log(
             `薪资提示：${unparsedSalaryCount} 个职位为面议/日薪/未解析${fontNote}，已按配置【${policyText}】`,
@@ -8205,16 +8570,26 @@
         return;
       }
 
-      // 详情级薪资兜底校验（防止卡片上薪资缺失或延迟渲染导致漏判）
-      const detailSalary = Core.getSalary();
-      if (detailSalary) {
-        const detailSalaryEval = evaluateSalary(detailSalary);
-        if (detailSalaryEval.parsed && !detailSalaryEval.pass) {
-          this.log(`跳过：详情薪资 "${detailSalary}" 不符合期望区间`);
-          state.currentIndex++;
-          UI.updateStatusBar();
-          return;
-        }
+      // 详情级薪资兜底校验（仅读取右侧当前详情薪资，绝不误读左侧首张卡片）
+      const detailSalaryInfo = Core.getDetailSalaryInfo();
+      const detailSalaryEval = detailSalaryInfo.text
+        ? evaluateSalary(detailSalaryInfo.text, detailSalaryInfo.element)
+        : null;
+      const detailSalary =
+        (detailSalaryEval && detailSalaryEval.decodedText) || detailSalaryInfo.text || "";
+      if (detailSalaryEval && !detailSalaryEval.pass) {
+        const reasonText =
+          detailSalaryEval.reason === "above_hard_max"
+            ? `超出岗位最高封顶(≤${state.salaryHardMax}K)`
+            : detailSalaryEval.reason === "above_max"
+              ? `超出期望上限(${state.salaryMax}K)`
+              : detailSalaryEval.reason === "below_min"
+                ? `低于期望下限(${state.salaryMin}K)`
+                : "未解析且未开启放行";
+        this.log(`跳过：详情薪资 "${detailSalary}" ${reasonText}`);
+        state.currentIndex++;
+        UI.updateStatusBar();
+        return;
       }
 
       // 详情级查重双保险：卡片公司名可能抓不到或不一致，用详情面板的公司名再查一次
@@ -9059,7 +9434,170 @@
     },
 
     /**
-     * 判断该会话在自动轮询中是否需要点击进去检查（零无效点击预过滤）
+     * 在左侧聊天列表每一项上渲染直观的彩色状态徽章（✅ 已发模板 / 📄 已发简历 / 🚫 已拒绝 / 👋 HR发起）
+     * 同时写入 data-bh-mark 属性；仅在状态变化时更新 DOM，零性能抖动，且不污染 .name-box 文本解析
+     */
+    decorateChatListItems(items = []) {
+      if (!Array.isArray(items) || items.length === 0) return;
+      for (const item of items) {
+        const li = item && item.element;
+        if (!li || !li.isConnected) continue;
+        const session = ChatSessionManager.findSession(item);
+        let markKey = "";
+        let badgeText = "";
+        let badgeBg = "";
+        let badgeColor = "";
+        let badgeBorder = "";
+
+        if (session && session.rejected) {
+          markKey = "rejected";
+          badgeText = "🚫 已拒绝";
+          badgeBg = "#fef2f2";
+          badgeColor = "#b91c1c";
+          badgeBorder = "#fecaca";
+        } else if (session && session.resumeSent && session.introSent) {
+          markKey = "intro_resume";
+          badgeText = "✅ 已发·已简历";
+          badgeBg = "#eff6ff";
+          badgeColor = "#1d4ed8";
+          badgeBorder = "#bfdbfe";
+        } else if (session && session.resumeSent) {
+          markKey = "resume";
+          badgeText = "📄 已发简历";
+          badgeBg = "#eff6ff";
+          badgeColor = "#1d4ed8";
+          badgeBorder = "#bfdbfe";
+        } else if (session && session.introSent) {
+          markKey = "intro";
+          badgeText = "✅ 已发模板";
+          badgeBg = "#ecfdf5";
+          badgeColor = "#047857";
+          badgeBorder = "#a7f3d0";
+        } else if (session && session.initiator === "hr") {
+          markKey = "hr_init";
+          badgeText = "👋 HR发起";
+          badgeBg = "#fff7ed";
+          badgeColor = "#c2410c";
+          badgeBorder = "#fed7aa";
+        }
+
+        const prevMark = li.getAttribute("data-bh-mark") || "";
+        if (prevMark === markKey) continue;
+
+        if (!markKey) {
+          li.removeAttribute("data-bh-mark");
+          const oldBadge = li.querySelector(".bh-session-badge");
+          if (oldBadge && oldBadge.parentNode) oldBadge.parentNode.removeChild(oldBadge);
+          continue;
+        }
+
+        li.setAttribute("data-bh-mark", markKey);
+        const host =
+          li.querySelector(".friend-content-warp") ||
+          li.querySelector(".friend-content") ||
+          li;
+        if (!host) continue;
+        try {
+          if (host.style && (!host.style.position || host.style.position === "static")) {
+            host.style.position = "relative";
+          }
+        } catch (_) {}
+
+        let badge = host.querySelector(".bh-session-badge");
+        if (!badge) {
+          badge = document.createElement("div");
+          badge.className = "bh-session-badge";
+          badge.style.cssText =
+            "position:absolute;right:8px;top:6px;font-size:10px;line-height:1.25;padding:1px 6px;border-radius:999px;pointer-events:none;z-index:2;font-weight:600;white-space:nowrap;";
+          host.appendChild(badge);
+        }
+        badge.textContent = badgeText;
+        badge.style.background = badgeBg;
+        badge.style.color = badgeColor;
+        badge.style.border = `1px solid ${badgeBorder}`;
+      }
+    },
+
+    /**
+     * 判断左侧列表预览文本是否属于我方刚发出的模板/简历消息（防止“自己发完引起预览变动 -> 回马枪重扫”）
+     */
+    _isOwnSentPreview(previewText) {
+      const norm = ChatIntentAnalyzer.normalizeForMatch(previewText || "");
+      if (!norm) return false;
+      if (/附件简历已发送|我的附件简历|我想要一份您的简历|图片/.test(previewText || "")) {
+        return true;
+      }
+      const list = state.settings.greetingsList || [];
+      for (const g of list) {
+        const gNorm = ChatIntentAnalyzer.normalizeForMatch(
+          typeof g === "string" ? g : g && g.content
+        );
+        if (!gNorm) continue;
+        if (
+          norm === gNorm ||
+          (norm.length >= 6 && gNorm.includes(norm)) ||
+          (gNorm.length >= 8 && norm.includes(gNorm.slice(0, 12)))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+
+    /**
+     * 处理完单个会话后，立即把左侧列表最新的实际预览文本同步到内存基线与持久化记录，杜绝回马枪重扫
+     */
+    _syncPostActionPreview(item, res) {
+      if (!item) return;
+      const freshItems = this.getChatListItems();
+      const fresh =
+        freshItems.find((i) => i.key === item.key) ||
+        (item.uid ? freshItems.find((i) => i.uid === item.uid) : null);
+      const latestPreview = fresh ? fresh.previewSig : item.previewSig;
+      this._seenListPreviews.set(item.key, latestPreview);
+      if (fresh && fresh.key !== item.key) {
+        this._seenListPreviews.set(fresh.key, latestPreview);
+      }
+      const targetSession =
+        (res && res.session) || ChatSessionManager.findSession(fresh || item);
+      if (targetSession && targetSession.key && latestPreview) {
+        ChatSessionManager.update(targetSession.key, {
+          lastPreviewSig: latestPreview,
+        });
+      }
+      this.decorateChatListItems(fresh ? [fresh] : [item]);
+    },
+
+    /**
+     * 检测列表最顶部是否有最新未处理消息（刚冒出的我方新打招呼，或新的未读红点），用于实时抢占优先处理
+     */
+    _hasTopPriorityInterrupt(excludeKey = "") {
+      const latestItems = this.getChatListItems();
+      if (latestItems.length === 0) return false;
+      const topSlice = latestItems.slice(0, 8);
+      for (const it of topSlice) {
+        if (excludeKey && it.key === excludeKey) continue;
+        const existing = ChatSessionManager.findSession(it);
+        if (existing && existing.rejected && settings.autoSkipRejected) continue;
+        if (
+          existing &&
+          existing.initiator === "hr" &&
+          !existing.introSent &&
+          settings.onlyFollowUpUserInitiated
+        ) {
+          continue;
+        }
+        if (it.unreadCount > 0) return true;
+        const seen = this._seenListPreviews.get(it.key);
+        if (seen === undefined && (!existing || !existing.introSent)) {
+          return true;
+        }
+      }
+      return false;
+    },
+
+    /**
+     * 判断该会话在自动轮询中是否需要点击进去检查（零无效点击预过滤：已打标会话无新回复直接跳过）
      */
     _shouldInspectInPoll(item) {
       const existing = ChatSessionManager.findSession(item);
@@ -9079,7 +9617,7 @@
         return { inspect: false, reason: "hr_initiated" };
       }
 
-      // 2. 列表预览本身就已是明确拒绝语且未读：仍可不点或标记，但若有未读进一次确认后直接标拒绝
+      // 2. 有未读红点：最高优先检查（可能是对方要简历或拒绝）
       if (item.unreadCount > 0) {
         return { inspect: true, reason: "unread" };
       }
@@ -9091,22 +9629,24 @@
         }
       }
 
-      // 4. 预览文本相对上次记录发生变化（可能对方回复了要简历或拒绝，但红点已被点掉）
+      // 4. 已发过模板的会话：仅当预览文本切实变成「非我方模板」的新内容时才复查，绝不对自己发出的模板回马枪
       if (
         existing &&
         item.previewSig &&
         existing.lastPreviewSig &&
-        item.previewSig !== existing.lastPreviewSig
+        item.previewSig !== existing.lastPreviewSig &&
+        !this._isOwnSentPreview(item.previewSig)
       ) {
         return { inspect: true, reason: "preview_changed" };
       }
 
-      // 5. 预览文本疑似包含“简历”且还没发过简历 -> 立即检查
+      // 5. 预览文本疑似包含“简历”且还没发过简历（且非我方已发送简历提示） -> 立即检查
       if (
         existing &&
         !existing.resumeSent &&
         settings.autoSendResumeOnRequest &&
-        /简历|cv|resume|附件/i.test(item.previewSig)
+        /简历|cv|resume|附件/i.test(item.previewSig) &&
+        !this._isOwnSentPreview(item.previewSig)
       ) {
         return { inspect: true, reason: "preview_resume_hint" };
       }
@@ -9156,14 +9696,18 @@
         return;
       }
 
+      // 实时刷新左侧可见会话的彩色标记徽章，用户一眼可知哪些已发模板/已拒绝/跳过
+      this.decorateChatListItems(items);
+
       const isFirstScan = !this._initialActiveChecked;
       if (isFirstScan) {
         this._initialActiveChecked = true;
         const activeItem = items.find((i) => i.isActive);
         if (activeItem) {
+          let activeRes = null;
           await this.withConversationLock(async () => {
             if (!state.isRunning || this.runToken !== token) return;
-            await HRInteractionManager.processConversation({
+            activeRes = await HRInteractionManager.processConversation({
               uid: activeItem.uid,
               hrName: activeItem.hrName,
               company: activeItem.company,
@@ -9172,16 +9716,18 @@
               ...this.consumePendingJobContext(activeItem.company, activeItem.jobTitle),
             });
           });
-          this._seenListPreviews.set(activeItem.key, activeItem.previewSig);
+          this._syncPostActionPreview(activeItem, activeRes);
           await this.setupMessageObserver(activeItem, token);
         }
       }
 
-      // 扩大顶部扫描窗口至前 30 条（不翻页、零额外开销），兼容电脑+手机双端并发海投峰值
+      // 扩大顶部监听窗口至前 30 条（兼容电脑+手机双端并发海投峰值）
+      // 关键区分：首次启动仅顺带核验顶部前 5 条未打标会话（绝不扫下面陈年老会话），启动后所有新冒出的会话均立刻优先响应
       const topWindow = items.slice(0, CONFIG.CHAT.NEW_ONLY_TOP_WINDOW || 30);
+      const initialUncheckedLimit = 5;
       const candidates = [];
 
-      topWindow.forEach((item) => {
+      topWindow.forEach((item, idx) => {
         const existing = ChatSessionManager.findSession(item);
         const prevPreview = this._seenListPreviews.get(item.key);
         const isNewlyAppeared = !isFirstScan && prevPreview === undefined;
@@ -9208,25 +9754,34 @@
           return;
         }
 
-        // 优先级 1：我刚在电脑或手机端打完招呼，新冒出来的顶部会话（即便无未读红点！）-> 立刻进去核验并补发模板话语
+        // 优先级 1：我刚在电脑或手机端打完招呼，新冒出来的顶部会话（即便无未读红点！）-> 立刻抢占补发模板话语
         if (isNewlyAppeared && (!existing || !existing.introSent)) {
           candidates.push({ item, priority: 1, trigger: "我方新打招呼" });
           return;
         }
 
-        // 优先级 2：我方已发起/待核验会话收到未读新消息（例如 HR 回复“发份简历”或“不太合适”）
+        // 优先级 2：收到未读红点新回复（例如 HR 回复“发份简历”或“不太合适”）
         if (item.unreadCount > 0) {
           candidates.push({ item, priority: 2, trigger: "新回复未读" });
           return;
         }
 
-        // 优先级 3：列表预览文本发生变化（可能 HR 刚发了消息或手机端首条招呼刚同步过来）
+        // 优先级 3：列表预览文本发生变化（过滤掉我方刚发完模板引起的自身预览变动，杜绝已打标会话回马枪！）
         if (previewChanged) {
-          candidates.push({ item, priority: 3, trigger: "消息变动" });
+          const skipSelfEcho =
+            existing && existing.introSent && this._isOwnSentPreview(item.previewSig);
+          if (!skipSelfEcho) {
+            candidates.push({ item, priority: 3, trigger: "消息变动" });
+            return;
+          }
+        }
+
+        // 已打标「已发模板」且无未读红点/无对方新消息：彻底跳过，绝不再轮询
+        if (existing && existing.introSent) {
           return;
         }
 
-        // 优先级 4：顶部前 30 条中尚未核验过，或上次为手机端刚建会话的空对话（短冷却重试最多 2 次）
+        // 优先级 4：顶部最新待核验会话（首轮仅看最顶部 5 条，避免把下面几十个陈年旧会话逐个点一遍），或手机端延迟同步空会话复检
         const canRetryEmpty =
           existing &&
           !existing.introSent &&
@@ -9237,11 +9792,11 @@
           Date.now() - (existing.lastCheckedAt || 0) >=
             (CONFIG.CHAT.EMPTY_CHAT_RETRY_COOLDOWN_MS || 2500);
 
+        const withinInitialWindow = !isFirstScan || idx < initialUncheckedLimit;
         if (
           settings.autoSendIntro &&
-          (!existing ||
-            (!existing.introSent && !existing.lastCheckedAt) ||
-            canRetryEmpty)
+          (canRetryEmpty ||
+            (withinInitialWindow && (!existing || (!existing.introSent && !existing.lastCheckedAt))))
         ) {
           candidates.push({
             item,
@@ -9270,8 +9825,17 @@
         "agreed_contact_card",
       ]);
 
-      for (const { item, trigger } of candidates) {
+      let preemptedByTop = false;
+      for (let ci = 0; ci < candidates.length; ci++) {
+        const { item, priority, trigger } = candidates[ci];
         if (!state.isRunning || this.runToken !== token) return;
+
+        // 实时抢占：准备处理较低优先级会话前，先看顶部是否刚刚冒出更新的消息/未读红点，有则立刻优先去顶部！
+        if (ci > 0 && priority > 1 && this._hasTopPriorityInterrupt(item.key)) {
+          preemptedByTop = true;
+          this.log("检测到顶部出现最新消息，优先抢占处理最新会话");
+          break;
+        }
 
         state.chatStats.currentAction = `${trigger}: ${item.hrName}`;
         UI.updateStatusBar();
@@ -9291,11 +9855,20 @@
             previewSig: item.previewSig,
             ...this.consumePendingJobContext(item.company, item.jobTitle),
           });
+          this._syncPostActionPreview(item, lastRes);
           await this.setupMessageObserver(item, token);
         });
 
         if (!processedItem) continue;
         if (!state.isRunning || this.runToken !== token) return;
+
+        // 发完当前会话后如顶部已有更新的新消息，立刻结束本批直接冲去顶部
+        if (ci < candidates.length - 1 && this._hasTopPriorityInterrupt(item.key)) {
+          preemptedByTop = true;
+          this.log("顶部有最新消息到达，立即优先处理");
+          break;
+        }
+
         const baseWait = sentActions.has(lastRes?.action)
           ? speedProfile.afterActionMs
           : speedProfile.afterSkipMs;
@@ -9307,7 +9880,7 @@
         );
       }
 
-      // 确保当前激活窗口始终有实时监听（复用已抓到的 items 避免重复触发布局）
+      // 确保当前激活窗口始终有实时监听
       const currentActive =
         candidates.length > 0
           ? this.getChatListItems().find((i) => i.isActive)
@@ -9317,6 +9890,10 @@
         (!this.messageObserver || this.currentMonitoredHR !== currentActive.key)
       ) {
         await this.setupMessageObserver(currentActive, token);
+      }
+
+      if (preemptedByTop) {
+        return;
       }
 
       state.chatStats.currentAction = "监听新发起与回复中";
@@ -9373,6 +9950,7 @@
           this.log("暂未检测到左侧联系人列表，稍后重试", "warn");
           break;
         }
+        this.decorateChatListItems(visibleItems);
 
         // 未读红点会话优先排到当前视口最前面处理
         const orderedItems = [
@@ -9381,6 +9959,7 @@
         ];
 
         const maxTotalScan = maxDepth * 4;
+        let preemptedToTop = false;
         for (const item of orderedItems) {
           if (!state.isRunning || this.runToken !== token) return;
           if (inspectedCount >= maxDepth || roundVisited.size >= maxTotalScan) break;
@@ -9419,6 +9998,7 @@
               previewSig: item.previewSig,
               ...this.consumePendingJobContext(item.company, item.jobTitle),
             });
+            this._syncPostActionPreview(item, res);
             await this.setupMessageObserver(item, token);
           });
 
@@ -9430,6 +10010,17 @@
             roundRejected++;
           } else if (res?.action === "skipped_hr_initiated") {
             roundHrInitiated++;
+          }
+
+          // 若当前已向下翻页，而列表顶部刚冒出新未读/新打招呼，立刻中断往下扫并回顶部优先处理！
+          if (
+            scrollBox &&
+            scrollBox.scrollTop > 10 &&
+            this._hasTopPriorityInterrupt(item.key)
+          ) {
+            preemptedToTop = true;
+            this.log("检测到顶部出现最新消息，中断翻页立刻回到顶部优先处理");
+            break;
           }
 
           if (!state.isRunning || this.runToken !== token) return;
@@ -9447,6 +10038,17 @@
               : pollWait,
             token
           );
+        }
+
+        if (preemptedToTop) {
+          if (scrollBox && scrollBox.scrollTop > 0) {
+            try {
+              scrollBox.scrollTo({ top: 0, behavior: "auto" });
+            } catch (_) {
+              scrollBox.scrollTop = 0;
+            }
+          }
+          return;
         }
 
         if (inspectedCount >= maxDepth || roundVisited.size >= maxTotalScan) {
@@ -9837,32 +10439,81 @@
     },
 
     /**
-     * 读取当前职位详情页的薪资（多候选选择器回退，读不到返回空串）
+     * 读取列表卡片内的薪资元素与文本（覆盖 BOSS 多版本卡片类名，便于字体解码器读取 fontFamily / Vue 数据）
      */
-    getSalary() {
+    getCardSalaryInfo(card) {
+      if (!card) return { text: "", element: null };
+      const selectors = [
+        ".job-salary",
+        ".salary",
+        ".salary-text",
+        ".job-info .salary",
+        ".job-title .salary",
+        '[class*="salary"]',
+      ];
+      for (const sel of selectors) {
+        const el = card.querySelector(sel);
+        if (el) {
+          const text = (el.textContent || "").trim();
+          if (text) return { text, element: el };
+        }
+      }
+      return { text: "", element: null };
+    },
+
+    /**
+     * 精确读取右侧当前职位详情面板的薪资元素与文本（严禁先查全局 .salary 误抓左侧首张卡片）
+     */
+    getDetailSalaryInfo() {
       try {
-        const selectors = [
-          ".salary",
-          ".job-salary",
+        const scopedSelectors = [
+          ".job-detail-box .salary",
+          ".job-detail-box .job-salary",
+          ".job-detail-header .salary",
+          ".job-detail-header .job-salary",
+          ".job-detail-info .salary",
+          ".job-detail .salary",
+          ".job-detail .job-salary",
+          ".job-banner .salary",
+          ".info-primary .salary",
+          ".job-primary .salary",
+          ".chat-conversation .salary",
+          ".chat-position-content .salary",
+          '[class*="position-content"] .salary',
+          ".info-public .salary",
           ".salary-desc",
           ".salary-range",
-          '[class*="position-content"] .salary',
-          ".job-detail .salary",
-          ".info-public .salary",
         ];
-        for (const sel of selectors) {
-          const el =
-            Core.getCachedElement(sel, true) || document.querySelector(sel);
-          if (el) {
-            const text = el.textContent.trim();
-            if (text) return text;
+        for (const sel of scopedSelectors) {
+          const el = document.querySelector(sel);
+          if (el && el.isConnected && !el.closest("li.job-card-box")) {
+            const text = (el.textContent || "").trim();
+            if (text) return { text, element: el };
           }
         }
-        return "";
+        // 兜底：遍历页面所有薪资节点，排除左侧卡片列表里的节点
+        const fallbackNodes = document.querySelectorAll(".salary, .job-salary");
+        for (const el of fallbackNodes) {
+          if (el && el.isConnected && !el.closest("li.job-card-box")) {
+            const text = (el.textContent || "").trim();
+            if (text) return { text, element: el };
+          }
+        }
+        return { text: "", element: null };
       } catch (e) {
-        Core.log(`获取薪资出错: ${e.message}`);
-        return "";
+        Core.log(`获取详情薪资出错: ${e.message}`);
+        return { text: "", element: null };
       }
+    },
+
+    /**
+     * 读取当前职位详情页的薪资文本（自动尝试解码 BOSS 加密字体）
+     */
+    getSalary() {
+      const info = this.getDetailSalaryInfo();
+      if (!info.text) return "";
+      const dec = SalaryFontDecoder.decode(info.text, info.element);
+      return dec.text || info.text;
     },
 
     /**
@@ -10496,6 +11147,10 @@
       state.excludeKeywords = parseKeywords(elements.excludeInput?.value || "");
       state.salaryMin = Math.max(0, parseFloat(elements.salaryMinInput?.value) || 0);
       state.salaryMax = Math.max(0, parseFloat(elements.salaryMaxInput?.value) || 0);
+      state.salaryHardMax = Math.max(
+        0,
+        parseFloat(elements.salaryHardMaxInput?.value) || 0
+      );
       if (
         state.salaryMin > 0 &&
         state.salaryMax > 0 &&
@@ -10532,13 +11187,19 @@
         logPanel.innerHTML = "";
       }
 
-      const salaryDesc =
-        state.salaryMin > 0 || state.salaryMax > 0
-          ? `${state.salaryMin || "不限"}~${state.salaryMax || "不限"}K` +
+      const salaryParts = [];
+      if (state.salaryMin > 0 || state.salaryMax > 0) {
+        salaryParts.push(
+          `${state.salaryMin || "不限"}~${state.salaryMax || "不限"}K` +
             (state.salaryMax > 0 && state.salaryExcludeFloorAtMax
               ? "（排除底薪≥上限）"
               : "")
-          : "不限";
+        );
+      }
+      if (state.salaryHardMax > 0) {
+        salaryParts.push(`最高≤${state.salaryHardMax}K`);
+      }
+      const salaryDesc = salaryParts.length > 0 ? salaryParts.join("｜") : "不限";
 
       Core.log(`开始自动海投，时间：${new Date().toLocaleTimeString()}`, "success");
       Core.log(
@@ -10830,6 +11491,7 @@
     state,
     parseKeywords,
     matchKeywords,
+    SalaryFontDecoder,
     parseSalaryDetail,
     evaluateSalary,
     DOMCache,
