@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BOSS海投助手 · 个人版
 // @namespace    https://github.com/Yangheyu123/boss-job-helper
-// @version      2.1.2
+// @version      2.1.3
 // @description  BOSS直聘个人定制海投工具：一线优先多选城市、薪资字体自动解码与顶薪封顶过滤、精准分级防重投（支持同公司多HR/新开职位）、防风控与强事务智能聊天状态机
 // @author       BOSS海投助手 · 个人版
 // @match        https://www.zhipin.com/web/*
@@ -1405,13 +1405,15 @@
     /**
      * 分级防重投核心校验
      * - stage="card"：卡片上若抓不到 HR 名，绝不误杀，放行交由详情页精准判
-     * - stage="detail"：已拿到完整公司/职位/HR名，严格按所选策略 + 同公司上限 + 冷却期判断
+     * - stage="detail"：已拿到完整公司/职位/HR名/jobId，严格按所选策略 + 同公司上限 + 冷却期判断
+     * - 在默认 hr_job 模式下：若当前岗位拿到平台唯一 jobId 且与已有记录 jobId 不同，直接识别为 HR 新开职位放行！
      * @returns {{ blocked: boolean, reason: string, matchedRecord: Object|null, companyCount: number }}
      */
     static checkDuplicate({
       company = "",
       title = "",
       hrName = "",
+      jobId = "",
       mode = DEDUP_MODES.HR_JOB,
       companyLimit = 0,
       cooldownDays = 0,
@@ -1447,6 +1449,7 @@
       });
       const normTitle = this._normalize(title);
       const normHr = this.normalizeHrName(hrName);
+      const normJobId = this._normalize(jobId);
 
       if (normalizedMode === DEDUP_MODES.COMPANY) {
         return {
@@ -1458,7 +1461,13 @@
       }
 
       if (normalizedMode === DEDUP_MODES.COMPANY_JOB && normTitle) {
-        const hit = activeRecords.find((r) => this._normalize(r.title) === normTitle);
+        const hit = activeRecords.find((r) => {
+          if (this._normalize(r.title) !== normTitle) return false;
+          // 若双方均有明确平台 jobId 且不相同，说明是该公司新发布的职位，放行
+          const rJobId = this._normalize(r.jobId);
+          if (normJobId && rJobId && normJobId !== rJobId) return false;
+          return true;
+        });
         if (hit) {
           return {
             blocked: true,
@@ -1485,11 +1494,18 @@
 
       if (normalizedMode === DEDUP_MODES.HR_JOB && normTitle) {
         if (normHr) {
-          const hit = activeRecords.find(
-            (r) =>
-              this._normalize(r.title) === normTitle &&
-              this.normalizeHrName(r.hrName) === normHr
-          );
+          const hit = activeRecords.find((r) => {
+            if (
+              this._normalize(r.title) !== normTitle ||
+              this.normalizeHrName(r.hrName) !== normHr
+            ) {
+              return false;
+            }
+            // 同公司+同职位名+同HR，但平台 jobId 明确不同 -> 是该 HR 重开的新职位，直接放行！
+            const rJobId = this._normalize(r.jobId);
+            if (normJobId && rJobId && normJobId !== rJobId) return false;
+            return true;
+          });
           if (hit) {
             return {
               blocked: true,
@@ -1500,11 +1516,17 @@
           }
         } else if (stage === "detail") {
           // 详情页仍缺失 HR 名时，仅匹配同样无 HR 名的旧同职位记录，绝不误杀其他已知 HR
-          const hit = activeRecords.find(
-            (r) =>
-              this._normalize(r.title) === normTitle &&
-              !this.normalizeHrName(r.hrName)
-          );
+          const hit = activeRecords.find((r) => {
+            if (
+              this._normalize(r.title) !== normTitle ||
+              this.normalizeHrName(r.hrName)
+            ) {
+              return false;
+            }
+            const rJobId = this._normalize(r.jobId);
+            if (normJobId && rJobId && normJobId !== rJobId) return false;
+            return true;
+          });
           if (hit) {
             return {
               blocked: true,
@@ -1576,12 +1598,13 @@
      * - 写入后按 lastAppliedAt 倒序，并按上限裁剪
      * @returns {boolean} 是否为新增（true）或仅更新（false）
      */
-    static addRecord({ title, company, salary, location = "", hrName = "" }) {
+    static addRecord({ title, company, salary, location = "", hrName = "", jobId = "" }) {
       try {
         const titleStr = String(title || "").trim();
         const companyStr = String(company || "").trim();
         const salaryStr = String(salary || "").trim();
         const cleanHrName = this._cleanHrDisplayName(hrName);
+        const jobIdStr = String(jobId || "").trim();
         // 职位 + 公司均为空时无法构成有效记录，跳过（薪资缺失允许记录）
         if (!titleStr && !companyStr) {
           Core.log("跳过记录：职位与公司均为空");
@@ -1589,27 +1612,43 @@
         }
         const baseKey = this.makeKey(titleStr, companyStr, salaryStr);
         const normHr = this.normalizeHrName(cleanHrName);
+        const normJobId = this._normalize(jobIdStr);
         const fullKey = normHr
           ? this.makeKey(titleStr, companyStr, salaryStr, normHr)
           : baseKey;
+        const jobScopedKey = normJobId ? `${fullKey}#${normJobId}` : fullKey;
         const records = this.getAll();
         const now = Date.now();
 
+        const isSameJobIdCompatible = (r) => {
+          const rJobId = this._normalize(r.jobId);
+          // 双方均有明确 jobId 且不同 -> 视为新发布的职位，独立存盘不覆盖
+          if (normJobId && rJobId && normJobId !== rJobId) return false;
+          return true;
+        };
+
         let existing = null;
-        if (normHr) {
+        if (normJobId) {
+          existing = records.find(
+            (r) => r.key === jobScopedKey || (r.jobId && this._normalize(r.jobId) === normJobId)
+          );
+        }
+        if (!existing && normHr) {
           existing =
-            records.find((r) => r.key === fullKey) ||
+            records.find((r) => r.key === fullKey && isSameJobIdCompatible(r)) ||
             records.find((r) => {
               const rBase = this.makeKey(r.title, r.company, r.salary);
               if (rBase !== baseKey) return false;
               const rHr = this.normalizeHrName(r.hrName);
-              return !rHr || rHr === normHr;
+              return (!rHr || rHr === normHr) && isSameJobIdCompatible(r);
             });
-        } else {
+        } else if (!existing) {
           existing =
-            records.find((r) => r.key === baseKey) ||
+            records.find((r) => r.key === baseKey && isSameJobIdCompatible(r)) ||
             records.find(
-              (r) => this.makeKey(r.title, r.company, r.salary) === baseKey
+              (r) =>
+                this.makeKey(r.title, r.company, r.salary) === baseKey &&
+                isSameJobIdCompatible(r)
             );
         }
 
@@ -1617,6 +1656,7 @@
           existing.lastAppliedAt = now;
           existing.location = existing.location || String(location || "").trim();
           existing.hrName = existing.hrName || cleanHrName;
+          existing.jobId = existing.jobId || jobIdStr;
           // 若旧记录字段为空而本次有值，补齐
           if (!existing.title && titleStr) existing.title = titleStr;
           if (!existing.company && companyStr) existing.company = companyStr;
@@ -1628,8 +1668,9 @@
           return false;
         }
 
-        // 若该 baseKey 已有其他 HR 的记录，则使用带 HR 名的 fullKey，否则首次可用 baseKey 或 fullKey
-        const keyToStore = normHr ? fullKey : baseKey;
+        // 若同一 fullKey 已有其他 jobId 的旧记录，使用带 jobId 的独立键避免冲突
+        const hasFullKeyConflict = records.some((r) => r.key === fullKey);
+        const keyToStore = hasFullKeyConflict && normJobId ? jobScopedKey : normHr ? fullKey : baseKey;
         records.push({
           key: keyToStore,
           title: titleStr,
@@ -1637,6 +1678,7 @@
           salary: salaryStr,
           location: String(location || "").trim(),
           hrName: cleanHrName,
+          jobId: jobIdStr,
           firstAppliedAt: now,
           lastAppliedAt: now,
         });
@@ -2306,10 +2348,24 @@
         if (byUid) return byUid;
       }
 
+      // 若本次请求带有明确新 uid，则回退匹配绝不认领已绑定其他 uid 的旧会话
+      // （防止几个月后同一 HR 新开同名职位生成全新 uid 会话时，误继承旧会话的已发/已拒绝状态！）
+      const isDifferentBoundUid = (r) =>
+        Boolean(
+          ids.uidKey &&
+            r &&
+            typeof r.key === "string" &&
+            r.key.startsWith("uid:") &&
+            r.key !== ids.uidKey
+        );
+
       // 3. 含岗位名的精确 HR 匹配
       if (ids.fullHrKey) {
         const byFull = all.find(
-          (r) => r && (r.key === ids.fullHrKey || (Array.isArray(r.aliases) && r.aliases.includes(ids.fullHrKey)))
+          (r) =>
+            r &&
+            !isDifferentBoundUid(r) &&
+            (r.key === ids.fullHrKey || (Array.isArray(r.aliases) && r.aliases.includes(ids.fullHrKey)))
         );
         if (byFull) return byFull;
       }
@@ -2320,6 +2376,7 @@
         const candidates = all.filter(
           (r) =>
             r &&
+            !isDifferentBoundUid(r) &&
             (r.key === ids.baseHrKey ||
               (Array.isArray(r.aliases) &&
                 (r.aliases.includes(ids.baseHrKey) ||
@@ -2610,6 +2667,56 @@
         if (s.initiator === "hr") hrInitiated++;
       }
       return { total: list.length, introSent, resumeSent, rejected, hrInitiated };
+    }
+
+    /**
+     * 同窗口重开新职位沟通时重置本轮交互标记（跳过磁盘 OR 合并，避免旧标记覆盖新职位）
+     */
+    static reopenForNewPosition(key, { jobTitle = "", positionSig = "" } = {}) {
+      const map = this._loadMap();
+      const target = map[key];
+      if (!target) return null;
+      const legacyKey = `${this._norm(target.hrName)}-${this._norm(target.company)}`;
+      if (legacyKey && legacyKey !== "-") {
+        state.hrInteractions.sentGreetingsHRs.delete(legacyKey);
+        state.hrInteractions.sentResumeHRs.delete(legacyKey);
+        state.hrInteractions.sentImageResumeHRs.delete(legacyKey);
+        StorageManager.setItem(
+          CONFIG.STORAGE_KEYS.SENT_GREETINGS_HRS,
+          Array.from(state.hrInteractions.sentGreetingsHRs)
+        );
+        StorageManager.setItem(
+          CONFIG.STORAGE_KEYS.SENT_RESUME_HRS,
+          Array.from(state.hrInteractions.sentResumeHRs)
+        );
+        StorageManager.setItem(
+          CONFIG.STORAGE_KEYS.SENT_IMAGE_RESUME_HRS,
+          Array.from(state.hrInteractions.sentImageResumeHRs)
+        );
+      }
+      const now = Date.now();
+      const next = {
+        ...target,
+        jobTitle: String(jobTitle || "").trim() || target.jobTitle || "",
+        initiator: "unknown",
+        introSent: false,
+        introSentCount: 0,
+        introSentAt: 0,
+        resumeSent: false,
+        resumeSentAt: 0,
+        lastResumeAttemptAt: 0,
+        imageResumeSent: false,
+        imageResumeSentAt: 0,
+        rejected: false,
+        rejectReason: "",
+        rejectedAt: 0,
+        emptyRetryCount: 0,
+        lastResetPositionSig: positionSig || target.lastResetPositionSig || "",
+        updatedAt: now,
+      };
+      map[key] = next;
+      this._persistMap(map, true);
+      return next;
     }
 
     static resetSession(key) {
@@ -3189,6 +3296,15 @@
       let hasMyselfResumeCard = false;
       let hasMyselfImage = false;
       let firstSpeaker = "none";
+      let lastNewPositionIdx = -1;
+      let lastNewPositionText = "";
+      const newPositionPattern =
+        /(?:沟通新职位|新沟通职位|沟通的新职位|职位已切换|切换到新职位|更换了沟通职位|正在与该boss沟通新职位|您正在沟通新职位)/i;
+      const postNewMyselfMessages = [];
+      const postNewFriendMessages = [];
+      const postNewSystemMessages = [];
+      let postNewFirstSpeaker = "none";
+      let postNewHasMyselfResumeCard = false;
 
       if (container) {
         const items = Array.from(
@@ -3212,12 +3328,28 @@
 
           if (isSystem) {
             const sysText = ChatIntentAnalyzer.normalizeText(li.textContent || "");
-            if (sysText) systemMessages.push(sysText);
+            if (sysText) {
+              systemMessages.push(sysText);
+              if (newPositionPattern.test(sysText)) {
+                lastNewPositionIdx = idx;
+                lastNewPositionText = sysText;
+                postNewMyselfMessages.length = 0;
+                postNewFriendMessages.length = 0;
+                postNewSystemMessages.length = 0;
+                postNewFirstSpeaker = "none";
+                postNewHasMyselfResumeCard = false;
+              } else if (lastNewPositionIdx >= 0) {
+                postNewSystemMessages.push(sysText);
+              }
+            }
             return;
           }
 
           if (isMyself) {
             if (firstSpeaker === "none") firstSpeaker = "myself";
+            if (lastNewPositionIdx >= 0 && postNewFirstSpeaker === "none") {
+              postNewFirstSpeaker = "myself";
+            }
             lastMyselfIdx = idx;
             const resumeCard = li.querySelector(
               ".message-card-wrap, [class*='resume-card'], [class*='attach-resume'], .item-resume"
@@ -3234,20 +3366,26 @@
               )
             ) {
               hasMyselfResumeCard = true;
+              if (lastNewPositionIdx >= 0) postNewHasMyselfResumeCard = true;
             }
             if (li.querySelector("img.img-view, .image-message img, .message-img img")) {
               hasMyselfImage = true;
             }
             if (rawText) {
               myselfMessages.push(rawText);
+              if (lastNewPositionIdx >= 0) postNewMyselfMessages.push(rawText);
             } else if (li.querySelector(".message-card-wrap, .job-card, img")) {
               myselfMessages.push("[卡片/非文本消息]");
+              if (lastNewPositionIdx >= 0) postNewMyselfMessages.push("[卡片/非文本消息]");
             }
             return;
           }
 
           if (isFriend) {
             if (firstSpeaker === "none") firstSpeaker = "friend";
+            if (lastNewPositionIdx >= 0 && postNewFirstSpeaker === "none") {
+              postNewFirstSpeaker = "friend";
+            }
             const cardWrap = li.querySelector(".message-card-wrap, .card-wrap");
             if (cardWrap) {
               const cardText = ChatIntentAnalyzer.normalizeText(
@@ -3296,6 +3434,7 @@
 
             if (friendText) {
               friendMessages.push(friendText);
+              if (lastNewPositionIdx >= 0) postNewFriendMessages.push(friendText);
               parsedTimeline.push({ idx, text: friendText });
             }
           }
@@ -3324,7 +3463,10 @@
         const el = document.querySelector(sel);
         if (el && Core._isElementVisible(el)) {
           const t = ChatIntentAnalyzer.normalizeText(el.textContent || "");
-          if (t) systemMessages.push(t);
+          if (t) {
+            systemMessages.push(t);
+            if (lastNewPositionIdx >= 0) postNewSystemMessages.push(t);
+          }
         }
       }
 
@@ -3355,6 +3497,14 @@
         firstSpeaker,
         hasMyselfResumeCard,
         hasMyselfImage,
+        hasNewPositionDivider: lastNewPositionIdx >= 0,
+        newPositionSig:
+          lastNewPositionIdx >= 0 ? `${lastNewPositionIdx}|${lastNewPositionText}` : "",
+        postNewMyselfMessages,
+        postNewFriendMessages,
+        postNewSystemMessages,
+        postNewFirstSpeaker,
+        postNewHasMyselfResumeCard,
         lastFriendSig: ChatIntentAnalyzer.buildFriendMessageSignature(
           friendMessages,
           cards
@@ -3404,8 +3554,59 @@
         jobTitle: snapshot.jobTitle,
       });
 
-      // ---- Step 1: 拒绝 / 不合适 / 职位关闭检测（最高优先级）----
+      // ---- Step 0: 同窗口新开职位重启检测（解决几个月前投过同HR、如今重开新职位复用老聊天窗口的场景）----
       let currentSession = session;
+      const hasDividerReset =
+        snapshot.hasNewPositionDivider &&
+        snapshot.newPositionSig &&
+        snapshot.newPositionSig !== (currentSession.lastResetPositionSig || "") &&
+        (currentSession.introSent || currentSession.rejected || currentSession.resumeSent);
+
+      const oldNormJob = ChatSessionManager._norm(currentSession.jobTitle);
+      const newNormJob = ChatSessionManager._norm(snapshot.jobTitle);
+      const isJobSwitchedInSameWindow = Boolean(
+        oldNormJob &&
+          newNormJob &&
+          oldNormJob !== newNormJob &&
+          !oldNormJob.includes(newNormJob) &&
+          !newNormJob.includes(oldNormJob) &&
+          (currentSession.introSent || currentSession.rejected)
+      );
+
+      if (hasDividerReset || isJobSwitchedInSameWindow) {
+        const reopened = ChatSessionManager.reopenForNewPosition(currentSession.key, {
+          jobTitle: snapshot.jobTitle,
+          positionSig:
+            snapshot.newPositionSig ||
+            `job:${newNormJob}|${snapshot.myselfMessages.length}`,
+        });
+        if (reopened) {
+          currentSession = reopened;
+          Core.log(
+            `检测到与该 HR 开启新职位沟通，已自动解锁新一轮跟进：${label}`,
+            "success"
+          );
+        }
+      }
+
+      // 若存在「沟通新职位」系统分割线，拒绝/发起方/历史对账仅看分割线之后的新职位消息，绝不被几个月前老职位污染
+      const activeMyselfMessages = snapshot.hasNewPositionDivider
+        ? snapshot.postNewMyselfMessages
+        : snapshot.myselfMessages;
+      const activeFriendMessages = snapshot.hasNewPositionDivider
+        ? snapshot.postNewFriendMessages
+        : snapshot.friendMessages;
+      const activeSystemMessages = snapshot.hasNewPositionDivider
+        ? snapshot.postNewSystemMessages
+        : snapshot.systemMessages;
+      const activeFirstSpeaker = snapshot.hasNewPositionDivider
+        ? snapshot.postNewFirstSpeaker
+        : snapshot.firstSpeaker;
+      const activeHasMyselfResumeCard = snapshot.hasNewPositionDivider
+        ? snapshot.postNewHasMyselfResumeCard
+        : snapshot.hasMyselfResumeCard;
+
+      // ---- Step 1: 拒绝 / 不合适 / 职位关闭检测（最高优先级）----
       if (state.settings.autoSkipRejected) {
         if (currentSession.rejected) {
           state.chatStats.rejectedSkippedCount++;
@@ -3419,8 +3620,8 @@
 
         const rejection = ChatIntentAnalyzer.analyzeRejection({
           recentFriendMessages: snapshot.recentFriendMessages,
-          friendMessages: snapshot.friendMessages,
-          systemMessages: snapshot.systemMessages,
+          friendMessages: activeFriendMessages,
+          systemMessages: activeSystemMessages,
         });
         if (rejection.rejected) {
           const updated = ChatSessionManager.markRejected(
@@ -3440,9 +3641,9 @@
 
       // ---- Step 2: 会话发起方校验（须早于历史对账，避免给 HR 主动搭讪误标 introSent）----
       const initiation = ChatIntentAnalyzer.isUserInitiatedConversation({
-        firstSpeaker: snapshot.firstSpeaker,
-        myselfMessages: snapshot.myselfMessages,
-        friendMessages: snapshot.friendMessages,
+        firstSpeaker: activeFirstSpeaker,
+        myselfMessages: activeMyselfMessages,
+        friendMessages: activeFriendMessages,
       });
 
       if (initiation.initiator === "user") {
@@ -3483,9 +3684,9 @@
       const inProgressResume =
         !currentSession.introSent && (Number(currentSession.introSentCount) || 0) > 0;
       const introHistoryCheck = ChatIntentAnalyzer.detectAlreadySentIntro(
-        snapshot.myselfMessages,
+        activeMyselfMessages,
         state.settings.greetingsList,
-        snapshot.friendMessages,
+        activeFriendMessages,
         {
           inProgressResume,
           introSentCount: currentSession.introSentCount || 0,
@@ -3514,9 +3715,9 @@
       }
 
       const resumeHistorySent = ChatIntentAnalyzer.detectAlreadySentResume({
-        myselfMessages: snapshot.myselfMessages,
-        systemMessages: snapshot.systemMessages,
-        hasMyselfResumeCard: snapshot.hasMyselfResumeCard,
+        myselfMessages: activeMyselfMessages,
+        systemMessages: activeSystemMessages,
+        hasMyselfResumeCard: activeHasMyselfResumeCard,
       });
       if (resumeHistorySent && !currentSession.resumeSent) {
         currentSession = ChatSessionManager.markResumeSent(currentSession.key);
@@ -4184,8 +4385,12 @@
             const liveSnap = this.collectConversationSnapshot(context);
             const liveReject = ChatIntentAnalyzer.analyzeRejection({
               recentFriendMessages: liveSnap.recentFriendMessages,
-              friendMessages: liveSnap.friendMessages,
-              systemMessages: liveSnap.systemMessages,
+              friendMessages: liveSnap.hasNewPositionDivider
+                ? liveSnap.postNewFriendMessages
+                : liveSnap.friendMessages,
+              systemMessages: liveSnap.hasNewPositionDivider
+                ? liveSnap.postNewSystemMessages
+                : liveSnap.systemMessages,
             });
             if (liveReject.rejected) {
               if (opts.sessionKey) {
@@ -9033,6 +9238,7 @@
               company: cardMeta.company,
               title: cardMeta.title,
               hrName: cardMeta.hrName,
+              jobId: cardMeta.jobId,
               mode: dedupMode,
               companyLimit: settings.dedupCompanyMaxCount,
               cooldownDays: settings.dedupCooldownDays,
@@ -9171,6 +9377,7 @@
       const detailTitle = Core.getPositionName() || currentCardMeta.title || "未知职位";
       const detailLocation = Core.getJobLocation() || "";
       const detailHrName = Core.getDetailHrName() || currentCardMeta.hrName || "";
+      const detailJobId = Core.getDetailJobId() || currentCardMeta.jobId || "";
 
       state.currentIndex++;
       UI.updateStatusBar();
@@ -9195,6 +9402,7 @@
           company: detailCompany,
           title: detailTitle,
           hrName: detailHrName,
+          jobId: detailJobId,
           mode: activeDedupMode,
           companyLimit: settings.dedupCompanyMaxCount,
           cooldownDays: settings.dedupCooldownDays,
@@ -9267,6 +9475,7 @@
           salary: detailSalary,
           location: detailLocation,
           hrName,
+          jobId: detailJobId,
         });
         incrementDailyApplyCounter();
         if (typeof refreshDeliveredRecordsView === "function") {
@@ -10187,9 +10396,20 @@
     _shouldInspectInPoll(item) {
       const existing = ChatSessionManager.findSession(item);
 
-      // 1. 已明确拒绝：若开启了自动跳过拒绝，直接静默跳过
+      // 1. 已明确拒绝：若开启了自动跳过拒绝，直接静默跳过（但若该会话切换了明显不同的新职位名则允许进入复检）
       if (existing && existing.rejected && settings.autoSkipRejected) {
-        return { inspect: false, reason: "rejected" };
+        const oldJob = ChatSessionManager._norm(existing.jobTitle);
+        const curJob = ChatSessionManager._norm(item.jobTitle);
+        const switchedToDifferentJob = Boolean(
+          oldJob &&
+            curJob &&
+            oldJob !== curJob &&
+            !oldJob.includes(curJob) &&
+            !curJob.includes(oldJob)
+        );
+        if (!switchedToDifferentJob) {
+          return { inspect: false, reason: "rejected" };
+        }
       }
 
       // 1.5 已识别为 HR 主动打招呼（非我方先发起）：零点击直接跳过
@@ -10867,10 +11087,20 @@
       return items.length > 0 ? items[0].element : null;
     },
 
-    /** 提取单个职位卡片上的职位名、公司名与可选 HR 姓名 */
+    /** 从链接或属性提取 BOSS 职位唯一 ID（用于区分同一 HR 重开的同名新职位） */
+    _extractJobIdFromHref(href) {
+      const s = String(href || "");
+      const m = s.match(/\/job_detail\/([^./?#]+)/i);
+      if (m && m[1]) return m[1].trim();
+      const q = s.match(/[?&](?:jobId|encryptJobId|jid)=([^&#]+)/i);
+      if (q && q[1]) return decodeURIComponent(q[1]).trim();
+      return "";
+    },
+
+    /** 提取单个职位卡片上的职位名、公司名、可选 HR 姓名与平台唯一 jobId */
     getCardJobMeta(card) {
       if (!card || typeof card.querySelector !== "function") {
-        return { title: "", company: "", hrName: "" };
+        return { title: "", company: "", hrName: "", jobId: "" };
       }
       const title = (card.querySelector(".job-name")?.textContent || "").trim();
       const company = (
@@ -10886,7 +11116,30 @@
         ""
       ).trim();
       const hrName = DeliveredRecordManager._cleanHrDisplayName(rawHr);
-      return { title, company, hrName };
+      const jobLink =
+        card.querySelector('a[href*="/job_detail/"]') ||
+        card.querySelector("a.job-name");
+      const jobId = (
+        card.getAttribute("data-jid") ||
+        card.getAttribute("data-jobid") ||
+        card.getAttribute("data-encrypt-jobid") ||
+        card.dataset?.jid ||
+        this._extractJobIdFromHref(jobLink?.getAttribute("href")) ||
+        ""
+      ).trim();
+      return { title, company, hrName, jobId };
+    },
+
+    /** 从右侧详情面板或 URL 提取当前职位唯一 jobId */
+    getDetailJobId() {
+      const detailLink =
+        document.querySelector('.job-detail-box a[href*="/job_detail/"]') ||
+        document.querySelector('.job-detail-header a[href*="/job_detail/"]') ||
+        document.querySelector('.job-detail-container a[href*="/job_detail/"]');
+      const fromLink = this._extractJobIdFromHref(detailLink?.getAttribute("href"));
+      if (fromLink) return fromLink;
+      const fromUrl = this._extractJobIdFromHref(window.location?.href || "");
+      return fromUrl || "";
     },
 
     /**

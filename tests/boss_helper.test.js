@@ -2617,3 +2617,166 @@ test("【U】端到端列表页 processJobList：同公司 2 个不同 HR 招同
     stopRun();
   }
 });
+
+test("【U】同一 HR 重新发布同名新职位（新 jobId）：即使冷却期设 0 永久也直接放行，老 jobId 依然拦截", () => {
+  resetWorld();
+  // 先投过该 HR 的老帖子 job_OLD_001
+  const r1 = DeliveredRecordManager.addRecord({
+    title: "前端开发工程师",
+    company: "星图科技",
+    salary: "10-15K",
+    hrName: "周先生",
+    jobId: "job_OLD_001",
+  });
+  assert.equal(r1, true);
+
+  // 再次刷到同一个老帖子 job_OLD_001 -> 拦截
+  const sameJob = DeliveredRecordManager.checkDuplicate({
+    company: "星图科技",
+    title: "前端开发工程师",
+    hrName: "周先生",
+    jobId: "job_OLD_001",
+    mode: DEDUP_MODES.HR_JOB,
+    cooldownDays: 0,
+  });
+  assert.equal(sameJob.blocked, true);
+  assert.equal(sameJob.reason, "same_hr_job");
+
+  // 该 HR 下架旧岗后新开了同名职位 job_NEW_002 -> 哪怕冷却期=0（永久），也必须放行！
+  const newJob = DeliveredRecordManager.checkDuplicate({
+    company: "星图科技",
+    title: "前端开发工程师",
+    hrName: "周先生",
+    jobId: "job_NEW_002",
+    mode: DEDUP_MODES.HR_JOB,
+    cooldownDays: 0,
+  });
+  assert.equal(newJob.blocked, false, "不同 jobId 代表 HR 新开职位，必须放行投递");
+
+  // 落盘新职位记录，不覆盖旧记录
+  const r2 = DeliveredRecordManager.addRecord({
+    title: "前端开发工程师",
+    company: "星图科技",
+    salary: "10-15K",
+    hrName: "周先生",
+    jobId: "job_NEW_002",
+  });
+  assert.equal(r2, true);
+  assert.equal(DeliveredRecordManager.getAll().length, 2);
+
+  // 验证卡片链接提取 jobId
+  const card = env._el("li", { class: "job-card-box" }, env.document.body);
+  const link = env._el("a", { class: "job-name", href: "/job_detail/abc987xyz.html?lid=123" }, card);
+  link.textContent = "前端开发工程师";
+  const comp = env._el("span", { class: "company-name" }, card);
+  comp.textContent = "星图科技";
+  assert.equal(Core.getCardJobMeta(card).jobId, "abc987xyz");
+});
+
+test("【U】聊天页：几个月前投过同 HR 已发/已拒（uid 旧），新开同名职位生成新 uid 绝不误继承旧状态", async () => {
+  resetWorld({
+    chats: [
+      {
+        uid: "u_NEW_JOB",
+        hrName: "周先生",
+        company: "星图科技",
+        jobTitle: "前端开发工程师",
+        messages: [{ side: "myself", text: "您好，看到贵司新开的岗位很感兴趣" }],
+      },
+    ],
+    activeUid: "u_NEW_JOB",
+  });
+
+  // 模拟几个月前旧会话 u_OLD_JOB 已发模板且被标记拒绝
+  const oldSess = ChatSessionManager.getOrCreate({
+    uid: "u_OLD_JOB",
+    hrName: "周先生",
+    company: "星图科技",
+    jobTitle: "前端开发工程师",
+  });
+  ChatSessionManager.markIntroSent(oldSess.key, 2);
+  ChatSessionManager.markRejected(oldSess.key, "职位已关闭", "");
+
+  // 新会话 u_NEW_JOB 绝不能误命中 u_OLD_JOB！
+  assert.equal(
+    ChatSessionManager.findSession({
+      uid: "u_NEW_JOB",
+      hrName: "周先生",
+      company: "星图科技",
+      jobTitle: "前端开发工程师",
+    }),
+    null,
+    "新 uid 会话不得误认领已绑定旧 uid 的历史记录"
+  );
+
+  const token = startRun();
+  try {
+    const res = await HRInteractionManager.processConversation({
+      uid: "u_NEW_JOB",
+      hrName: "周先生",
+      company: "星图科技",
+      jobTitle: "前端开发工程师",
+    });
+    assert.equal(res.action, "sent_intro", "新开职位会话必须正常补发自我介绍");
+    assert.deepEqual(env.getSentTexts("u_NEW_JOB"), [G1, G2]);
+  } finally {
+    stopRun();
+  }
+});
+
+test("【U】聊天页：BOSS 复用同一老窗口并插「沟通新职位」分割线时自动解锁新一轮自我介绍且不重发", async () => {
+  resetWorld({
+    chats: [
+      {
+        uid: "u_REUSED_WIN",
+        hrName: "林总",
+        company: "蓝鲸科技",
+        jobTitle: "前端开发工程师",
+        messages: [
+          { side: "myself", text: "几个月前的打招呼" },
+          { side: "myself", text: G1 },
+          { side: "myself", text: G2 },
+          { side: "system", text: "该职位已关闭" },
+          // 几个月后重新投递该 HR 新开的同名职位，BOSS 在同一窗口追加系统分割线 + 新打招呼
+          { side: "system", text: "您正在与该Boss沟通新职位：前端开发工程师" },
+          { side: "myself", text: "您好，对贵司新开的这个岗位很感兴趣" },
+        ],
+      },
+    ],
+    activeUid: "u_REUSED_WIN",
+  });
+
+  // 模拟几个月前该窗口已经被标了已发模板 + 已拒绝（旧职位关闭）
+  const oldSess = ChatSessionManager.getOrCreate({
+    uid: "u_REUSED_WIN",
+    hrName: "林总",
+    company: "蓝鲸科技",
+    jobTitle: "前端开发工程师",
+  });
+  ChatSessionManager.markIntroSent(oldSess.key, 2);
+  ChatSessionManager.markRejected(oldSess.key, "系统提示：职位已关闭", "");
+
+  const token = startRun();
+  try {
+    const res1 = await HRInteractionManager.processConversation({
+      uid: "u_REUSED_WIN",
+      hrName: "林总",
+      company: "蓝鲸科技",
+      jobTitle: "前端开发工程师",
+    });
+    assert.equal(res1.action, "sent_intro", "检测到沟通新职位分割线后，必须解锁并补发新一轮自我介绍");
+    assert.deepEqual(env.getSentTexts("u_REUSED_WIN"), [G1, G2]);
+
+    // 紧接着第二次扫描：新职位这一轮已经发完，绝不重复发送！
+    const res2 = await HRInteractionManager.processConversation({
+      uid: "u_REUSED_WIN",
+      hrName: "林总",
+      company: "蓝鲸科技",
+      jobTitle: "前端开发工程师",
+    });
+    assert.equal(res2.action, "noop", "新职位自我介绍发完后，二次扫描绝不重发");
+    assert.equal(env.getSentTexts("u_REUSED_WIN").length, 2);
+  } finally {
+    stopRun();
+  }
+});
