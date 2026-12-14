@@ -16,6 +16,8 @@ globalThis.__BOSS_HELPER_SKIP_AUTO_INIT__ = true;
 const helper = require("../Boss_helper.js");
 const {
   CONFIG,
+  DEDUP_MODES,
+  normalizeDedupMode,
   state,
   parseKeywords,
   matchKeywords,
@@ -2305,6 +2307,313 @@ test("【T】仅新消息首轮不扫陈年老列表（限顶部 5 条）且顶�
   } finally {
     Core.switchToChatItem = origSwitch;
     state.settings.chatSpeedMode = "balanced";
+    stopRun();
+  }
+});
+
+// ============================================================
+// 【U】分级防重投：同公司多 HR / 同公司新开职位 / 上限保护 / 冷却期 / 卡片不误杀
+// ============================================================
+
+test("【U】精准防重（hr_job）：同公司 5 个不同 HR 招同一职位全放行独立存盘，第 6 个触发同公司上限防刷屏", () => {
+  resetWorld();
+  const hrs = ["张先生", "李女士", "王经理", "赵主管", "钱总"];
+
+  for (let i = 0; i < hrs.length; i++) {
+    const check = DeliveredRecordManager.checkDuplicate({
+      company: "星河科技",
+      title: "前端开发工程师",
+      hrName: hrs[i],
+      mode: DEDUP_MODES.HR_JOB,
+      companyLimit: 5,
+      cooldownDays: 14,
+      stage: "detail",
+    });
+    assert.equal(check.blocked, false, `第 ${i + 1} 个不同 HR (${hrs[i]}) 必须放行`);
+    const added = DeliveredRecordManager.addRecord({
+      title: "前端开发工程师",
+      company: "星河科技",
+      salary: "10-15K",
+      hrName: hrs[i],
+    });
+    assert.equal(added, true, `不同 HR (${hrs[i]}) 应独立存盘，绝不互相覆盖`);
+  }
+
+  assert.equal(DeliveredRecordManager.getAll().length, 5, "5 个不同 HR 应保留 5 条独立记录");
+  assert.equal(DeliveredRecordManager.countCompanyRecords("星河科技"), 5);
+
+  // 同公司同职位再次遇到已投过的「张先生」（即使黏了“在线”或“·HR”后缀），必须精准拦截
+  const sameHrCheck = DeliveredRecordManager.checkDuplicate({
+    company: "星河科技",
+    title: "前端开发工程师",
+    hrName: "张先生·HR 刚刚活跃",
+    mode: DEDUP_MODES.HR_JOB,
+    companyLimit: 5,
+    cooldownDays: 14,
+    stage: "detail",
+  });
+  assert.equal(sameHrCheck.blocked, true);
+  assert.equal(sameHrCheck.reason, "same_hr_job");
+
+  // 第 6 个新 HR 在上限=5 时应被同公司上限拦住（防外包疯狂铺岗刷屏）
+  const sixthHrBlocked = DeliveredRecordManager.checkDuplicate({
+    company: "星河科技",
+    title: "前端开发工程师",
+    hrName: "孙女士",
+    mode: DEDUP_MODES.HR_JOB,
+    companyLimit: 5,
+    cooldownDays: 14,
+    stage: "detail",
+  });
+  assert.equal(sixthHrBlocked.blocked, true);
+  assert.equal(sixthHrBlocked.reason, "company_limit_reached");
+
+  // 把同公司上限设为 0（不限）时，第 6 个新 HR 立刻放行
+  const sixthHrUnlimited = DeliveredRecordManager.checkDuplicate({
+    company: "星河科技",
+    title: "前端开发工程师",
+    hrName: "孙女士",
+    mode: DEDUP_MODES.HR_JOB,
+    companyLimit: 0,
+    cooldownDays: 14,
+    stage: "detail",
+  });
+  assert.equal(sixthHrUnlimited.blocked, false);
+});
+
+test("【U】五种防重策略对比：同公司新开职位、同公司其他 HR、严格模式与关闭模式", () => {
+  resetWorld();
+  DeliveredRecordManager.addRecord({
+    title: "前端开发工程师",
+    company: "云翼网络",
+    salary: "10-15K",
+    hrName: "陈先生",
+  });
+
+  // 场景1：同公司新开职位（即便还是同一个 HR 陈先生）
+  const newJob = { company: "云翼网络", title: "全栈开发工程师", hrName: "陈先生" };
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({ ...newJob, mode: DEDUP_MODES.HR_JOB }).blocked,
+    false,
+    "hr_job：同公司新开职位必须放行"
+  );
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({ ...newJob, mode: DEDUP_MODES.COMPANY_JOB }).blocked,
+    false,
+    "company_job：同公司新开职位必须放行"
+  );
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({ ...newJob, mode: DEDUP_MODES.COMPANY_HR }).reason,
+    "same_company_hr",
+    "company_hr：同一 HR 只投 1 次"
+  );
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({ ...newJob, mode: DEDUP_MODES.COMPANY }).reason,
+    "same_company",
+    "company：同公司任意职位均拦截"
+  );
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({ ...newJob, mode: DEDUP_MODES.OFF }).blocked,
+    false,
+    "off：关闭本地查重全部放行"
+  );
+
+  // 场景2：同公司同职位，但换了另一个 HR「周女士」
+  const otherHr = { company: "云翼网络", title: "前端开发工程师", hrName: "周女士" };
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({ ...otherHr, mode: DEDUP_MODES.HR_JOB }).blocked,
+    false,
+    "hr_job：同公司不同 HR 招同职位必须放行"
+  );
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({ ...otherHr, mode: DEDUP_MODES.COMPANY_HR }).blocked,
+    false,
+    "company_hr：同公司不同 HR 招同职位必须放行"
+  );
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({ ...otherHr, mode: DEDUP_MODES.COMPANY_JOB }).reason,
+    "same_company_job",
+    "company_job：同公司同职位只投 1 个 HR"
+  );
+});
+
+test("【U】冷却天数自动解锁 + 卡片阶段缺 HR 名绝不误杀 + StatePersistence 持久化（含 0 值）", () => {
+  resetWorld();
+  const baseNow = Date.now();
+  const sixteenDaysAgo = baseNow - 16 * 24 * 60 * 60 * 1000;
+  StorageManager.setItem(CONFIG.STORAGE_KEYS.DELIVERED_RECORDS, [
+    {
+      key: "前端开发|远景科技|10-15k|林女士",
+      title: "前端开发",
+      company: "远景科技",
+      salary: "10-15K",
+      hrName: "林女士",
+      firstAppliedAt: sixteenDaysAgo,
+      lastAppliedAt: sixteenDaysAgo,
+    },
+  ]);
+
+  // 14 天冷却期：16 天前的旧记录自动解锁放行
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({
+      company: "远景科技",
+      title: "前端开发",
+      hrName: "林女士",
+      mode: DEDUP_MODES.HR_JOB,
+      cooldownDays: 14,
+      now: baseNow,
+    }).blocked,
+    false,
+    "超过冷却天数应自动解锁可重投"
+  );
+
+  // 冷却天数=0（永久记住）：16 天前的记录仍精准拦截
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({
+      company: "远景科技",
+      title: "前端开发",
+      hrName: "林女士",
+      mode: DEDUP_MODES.HR_JOB,
+      cooldownDays: 0,
+      now: baseNow,
+    }).blocked,
+    true,
+    "冷却天数=0 时永久拦截"
+  );
+
+  // 卡片阶段没有 HR 名：即使 0 冷却，在 hr_job/company_hr 模式下绝不提前误杀，留到详情页判
+  assert.equal(
+    DeliveredRecordManager.checkDuplicate({
+      company: "远景科技",
+      title: "前端开发",
+      hrName: "",
+      mode: DEDUP_MODES.HR_JOB,
+      cooldownDays: 0,
+      stage: "card",
+      now: baseNow,
+    }).blocked,
+    false,
+    "卡片阶段无 HR 名时绝不误杀同公司其他 HR"
+  );
+
+  // StatePersistence 持久化往返（特别校验 0 值不被覆盖成默认 5/14）
+  state.settings.dedupMode = DEDUP_MODES.COMPANY_HR;
+  state.settings.dedupCompanyMaxCount = 0;
+  state.settings.dedupCooldownDays = 0;
+  StatePersistence.saveState();
+  state.settings.dedupMode = DEDUP_MODES.COMPANY;
+  state.settings.dedupCompanyMaxCount = 9;
+  state.settings.dedupCooldownDays = 30;
+  StatePersistence.loadState();
+  assert.equal(state.settings.dedupMode, DEDUP_MODES.COMPANY_HR);
+  assert.equal(state.settings.dedupCompanyMaxCount, 0);
+  assert.equal(state.settings.dedupCooldownDays, 0);
+  assert.equal(normalizeDedupMode("unknown_val"), DEDUP_MODES.HR_JOB);
+});
+
+test("【U】端到端列表页 processJobList：同公司 2 个不同 HR 招同职位（卡片无 HR 名）全投递，再遇同 HR 精准跳过", async () => {
+  resetWorld();
+  const doc = env.document;
+  doc.body.textContent = "";
+
+  const origInterval = CONFIG.OPERATION_INTERVAL;
+  const origRandom = state.settings.randomDelayEnabled;
+  const origHandleModal = Core.handleGreetingModal.bind(Core);
+  CONFIG.OPERATION_INTERVAL = 5;
+  state.settings.randomDelayEnabled = false;
+  state.settings.dedupMode = DEDUP_MODES.HR_JOB;
+  state.settings.dedupCompanyMaxCount = 5;
+  state.settings.dedupCooldownDays = 14;
+  state.settings.recruiterActivityStatus = ["不限"];
+  state.includeKeywords = ["前端"];
+  state.excludeKeywords = [];
+  state.locationKeywords = [];
+  state.salaryMin = 0;
+  state.salaryMax = 0;
+  state.salaryHardMax = 0;
+  state.jobList = [];
+  state.currentIndex = 0;
+
+  // 预先记录已投过「未来科技 · 前端工程师 · HR 张三」
+  DeliveredRecordManager.addRecord({
+    title: "前端工程师",
+    company: "未来科技",
+    salary: "10-15K",
+    hrName: "张三",
+  });
+
+  // 构造右侧详情区（点击卡片时切换详情里的 HR 姓名与按钮）
+  const detailBox = env._el("div", { class: "job-detail-box" }, doc.body);
+  const detailHeader = env._el("div", { class: "job-detail-header" }, detailBox);
+  const detailTitleEl = env._el("span", { class: "job-name" }, detailHeader);
+  const detailSalaryEl = env._el("span", { class: "salary" }, detailHeader);
+  const bossInfo = env._el("div", { class: "job-boss-info" }, detailBox);
+  const bossNameEl = env._el("h2", { class: "name" }, bossInfo);
+  const bossAttrEl = env._el("div", { class: "boss-info-attr" }, bossInfo);
+  const chatBtn = env._el("a", { class: "op-btn-chat" }, detailBox);
+  chatBtn.textContent = "立即沟通";
+
+  const clickedHrs = [];
+  let activeHrForBtn = "";
+  chatBtn.addEventListener("click", () => {
+    clickedHrs.push(activeHrForBtn);
+  });
+
+  // 构造左侧 3 张同公司同职位卡片（刻意不放卡片 HR 名，模拟真实卡片无 HR 名场景）
+  const ul = env._el("ul", { class: "job-list-box" }, doc.body);
+  const mockJobs = [
+    { title: "前端工程师", company: "未来科技", salary: "10-15K", hr: "张三", activeTag: "在线" }, // 已投过同 HR 同职位 -> 详情精准拦截
+    { title: "前端工程师", company: "未来科技", salary: "10-15K", hr: "李四", activeTag: "刚刚活跃" }, // 同公司不同 HR -> 放行投递
+    { title: "前端工程师", company: "未来科技", salary: "10-15K", hr: "王五", activeTag: "今日活跃" }, // 同公司第3个 HR -> 放行投递
+  ];
+
+  for (const job of mockJobs) {
+    const li = env._el("li", { class: "job-card-box" }, ul);
+    const jn = env._el("span", { class: "job-name" }, li);
+    jn.textContent = job.title;
+    const cn = env._el("span", { class: "company-name" }, li);
+    cn.textContent = job.company;
+    const sal = env._el("span", { class: "salary" }, li);
+    sal.textContent = job.salary;
+    li.addEventListener("click", () => {
+      activeHrForBtn = job.hr;
+      detailTitleEl.textContent = job.title;
+      detailSalaryEl.textContent = job.salary;
+      // 模拟 BOSS 真实 DOM：.name 里混着内嵌 <span class="boss-online-tag">在线</span>
+      bossNameEl.textContent = "";
+      bossNameEl.appendChild(doc.createTextNode(job.hr));
+      const tag = env._el("span", { class: "boss-online-tag" }, bossNameEl);
+      tag.textContent = job.activeTag;
+      bossAttrEl.textContent = `${job.company} · HR`;
+      chatBtn.textContent = "立即沟通";
+    });
+  }
+
+  Core.handleGreetingModal = async () => true;
+  const token = startRun();
+  try {
+    await Core.processJobList(token); // 扫描 + 处理第 1 张（张三 -> 拦截）
+    await Core.processJobList(token); // 处理第 2 张（李四 -> 投递）
+    await Core.processJobList(token); // 处理第 3 张（王五 -> 投递）
+
+    assert.deepEqual(
+      clickedHrs,
+      ["李四", "王五"],
+      "同公司同职位已投过的张三被精准拦截，李四与王五均顺利投递！"
+    );
+    assert.equal(DeliveredRecordManager.getAll().length, 3, "张三/李四/王五共落盘 3 条独立记录");
+    assert.deepEqual(
+      DeliveredRecordManager.getAll().map((r) => r.hrName).sort(),
+      ["张三", "李四", "王五"],
+      "详情提取 HR 名必须剔除内嵌的在线/活跃标签，保持纯净姓名"
+    );
+  } finally {
+    Core.handleGreetingModal = origHandleModal;
+    CONFIG.OPERATION_INTERVAL = origInterval;
+    state.settings.randomDelayEnabled = origRandom;
+    state.includeKeywords = [];
+    state.jobList = [];
+    state.currentIndex = 0;
     stopRun();
   }
 });

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BOSS海投助手 · 个人版
 // @namespace    https://github.com/Yangheyu123/boss-job-helper
-// @version      2.1.1
-// @description  BOSS直聘个人定制海投工具：一线优先多选城市、薪资字体自动解码与顶薪封顶过滤、防风控与强事务智能聊天状态机（防重发/拒绝静默/求简历自动发）
+// @version      2.1.2
+// @description  BOSS直聘个人定制海投工具：一线优先多选城市、薪资字体自动解码与顶薪封顶过滤、精准分级防重投（支持同公司多HR/新开职位）、防风控与强事务智能聊天状态机
 // @author       BOSS海投助手 · 个人版
 // @match        https://www.zhipin.com/web/*
 // @match        https://www.zhipin.com/*
@@ -255,6 +255,36 @@
     }
   };
 
+  const DEDUP_MODES = {
+    HR_JOB: "hr_job",
+    COMPANY_HR: "company_hr",
+    COMPANY_JOB: "company_job",
+    COMPANY: "company",
+    OFF: "off",
+  };
+
+  function normalizeDedupMode(mode) {
+    const valid = Object.values(DEDUP_MODES);
+    return valid.includes(mode) ? mode : DEDUP_MODES.HR_JOB;
+  }
+
+  function _resolveInitialDedupMode() {
+    const stored = localStorage.getItem("dedupMode");
+    if (stored) return normalizeDedupMode(stored);
+    if (localStorage.getItem("skipDelivered") === "false") {
+      return DEDUP_MODES.OFF;
+    }
+    return DEDUP_MODES.HR_JOB;
+  }
+
+  function _parseStoredNonNegInt(key, defaultValue) {
+    const raw = localStorage.getItem(key);
+    if (raw === null || raw === "") return defaultValue;
+    const parsed = parseInt(raw, 10);
+    if (Number.isNaN(parsed) || parsed < 0) return defaultValue;
+    return parsed;
+  }
+
   const state = {
     isRunning: false,
     currentIndex: 0,
@@ -348,7 +378,10 @@
       },
       autoReply: getStoredJSON("autoReply", false),
       aiGreetingEnabled: getStoredJSON("aiGreetingEnabled", true),
-      skipDelivered: getStoredJSON("skipDelivered", true),
+      dedupMode: _resolveInitialDedupMode(),
+      dedupCompanyMaxCount: _parseStoredNonNegInt("dedupCompanyMaxCount", 5),
+      dedupCooldownDays: _parseStoredNonNegInt("dedupCooldownDays", 14),
+      skipDelivered: _resolveInitialDedupMode() !== DEDUP_MODES.OFF,
       useAutoSendImageResume: getStoredJSON("useAutoSendImageResume", false),
       imageResumeData: localStorage.getItem("imageResumeData") || null,
       communicationMode:
@@ -409,6 +442,9 @@
     salaryHardMaxInput: null,
     salaryExcludeFloorCheckbox: null,
     salaryAllowUnparsedCheckbox: null,
+    dedupModeSelector: null,
+    dedupCompanyMaxInput: null,
+    dedupCooldownDaysInput: null,
     includeMatchModeSelector: null,
     miniIcon: null,
   };
@@ -1263,9 +1299,10 @@
   }
 
   /**
-   * 已投递公司记录管理
-   * 判定同一投递目标的依据：title + company + salary 归一化后拼接的 key
-   * 存储：localStorage["deliveredRecords"] = JSON 数组
+   * 已投递记录与分级防重投管理
+   * - 支持 5 种防重策略：hr_job（同公司+同职位+同HR · 推荐默认）、company_hr、company_job、company、off
+   * - 支持「同公司最多投递次数」防外包刷屏 + 「冷却天数」自动解锁老记录
+   * - 存储：localStorage["deliveredRecords"] = JSON 数组
    */
   class DeliveredRecordManager {
     /** 归一化字段：小写 + 去首尾空白 + 折叠多余空格 */
@@ -1276,18 +1313,84 @@
         .replace(/\s+/g, " ");
     }
 
-    /** 由职位/公司/薪资生成唯一 key */
-    static makeKey(title, company, salary) {
-      return [
+    /**
+     * 清洗 HR 显示姓名：去除 BOSS 页面可能黏连的在线/活跃标签与「·HR/·招聘者」头衔后缀
+     */
+    static _cleanHrDisplayName(raw) {
+      let s = String(raw || "")
+        .replace(/[\r\n\t]+/g, " ")
+        .trim();
+      if (!s) return "";
+      // 剥离头衔后缀（如 "张先生·HR"、"李女士 · 招聘经理"）
+      if (/[·•|｜/]/.test(s)) {
+        s = s.split(/[·•|｜/]/)[0].trim();
+      }
+      // 剥离黏连的活跃度/在线状态后缀
+      s = s
+        .replace(
+          /(?:刚刚活跃|今日活跃|昨日活跃|3日内活跃|本周活跃|本月活跃|近半年活跃|半年前活跃|在线)+$/g,
+          ""
+        )
+        .trim();
+      return s;
+    }
+
+    /** 归一化 HR 姓名用于精准查重 */
+    static normalizeHrName(hrName) {
+      return this._normalize(this._cleanHrDisplayName(hrName));
+    }
+
+    /**
+     * 由职位/公司/薪资（可选附加 HR 名）生成唯一 key
+     * - 3 参（或 hrName 为空）返回 "title|company|salary"（兼容旧记录与既有单测）
+     * - 4 参且 hrName 非空返回 "title|company|salary|hrName"（支持同公司同职位多 HR 独立存盘）
+     */
+    static makeKey(title, company, salary, hrName = "") {
+      const base = [
         this._normalize(title),
         this._normalize(company),
         this._normalize(salary),
       ].join("|");
+      const normHr = this.normalizeHrName(hrName);
+      return normHr ? `${base}|${normHr}` : base;
+    }
+
+    /** 判断某条记录是否在防重冷却期内（cooldownDays <= 0 表示永久有效） */
+    static _isWithinCooldown(record, cooldownDays = 0, now = Date.now()) {
+      const days = Math.max(0, Number(cooldownDays) || 0);
+      if (days <= 0) return true;
+      const ts = Number(record?.lastAppliedAt || record?.firstAppliedAt || 0);
+      if (!ts) return true;
+      return now - ts < days * 24 * 60 * 60 * 1000;
+    }
+
+    /** 获取某家公司在冷却期内的全部有效投递记录 */
+    static getActiveCompanyRecords(company, { cooldownDays = 0, now = Date.now() } = {}) {
+      const normalizedCompany = this._normalize(company);
+      if (!normalizedCompany) return [];
+      return this.getAll().filter(
+        (r) =>
+          r &&
+          this._normalize(r.company) === normalizedCompany &&
+          this._isWithinCooldown(r, cooldownDays, now)
+      );
+    }
+
+    /** 统计某家公司在冷却期内已投递的独立次数（按 职位+HR 去重） */
+    static countCompanyRecords(company, { cooldownDays = 0, now = Date.now() } = {}) {
+      const active = this.getActiveCompanyRecords(company, { cooldownDays, now });
+      if (active.length === 0) return 0;
+      const uniq = new Set();
+      for (const r of active) {
+        const t = this._normalize(r.title);
+        const h = this.normalizeHrName(r.hrName);
+        uniq.add(`${t}|${h || r.key || ""}`);
+      }
+      return uniq.size;
     }
 
     /**
-     * 投递前查重：同公司任意职位均视为已投递
-     * 每次从 localStorage 现读，保证运行中新增的记录也参与判断
+     * 投递前查重（兼容旧接口）：查询某公司是否存在任意已投递记录
      * @param {string} company - 公司名
      * @returns {boolean} 该公司是否已投递过（公司名为空时返回 false，避免误杀）
      */
@@ -1299,6 +1402,153 @@
       );
     }
 
+    /**
+     * 分级防重投核心校验
+     * - stage="card"：卡片上若抓不到 HR 名，绝不误杀，放行交由详情页精准判
+     * - stage="detail"：已拿到完整公司/职位/HR名，严格按所选策略 + 同公司上限 + 冷却期判断
+     * @returns {{ blocked: boolean, reason: string, matchedRecord: Object|null, companyCount: number }}
+     */
+    static checkDuplicate({
+      company = "",
+      title = "",
+      hrName = "",
+      mode = DEDUP_MODES.HR_JOB,
+      companyLimit = 0,
+      cooldownDays = 0,
+      stage = "detail",
+      now = Date.now(),
+    } = {}) {
+      const normalizedMode = normalizeDedupMode(mode);
+      if (normalizedMode === DEDUP_MODES.OFF) {
+        return { blocked: false, reason: "off", matchedRecord: null, companyCount: 0 };
+      }
+
+      const normCompany = this._normalize(company);
+      if (!normCompany) {
+        return {
+          blocked: false,
+          reason: "no_company",
+          matchedRecord: null,
+          companyCount: 0,
+        };
+      }
+
+      const activeRecords = this.getActiveCompanyRecords(company, {
+        cooldownDays,
+        now,
+      });
+      if (activeRecords.length === 0) {
+        return { blocked: false, reason: "pass", matchedRecord: null, companyCount: 0 };
+      }
+
+      const companyCount = this.countCompanyRecords(company, {
+        cooldownDays,
+        now,
+      });
+      const normTitle = this._normalize(title);
+      const normHr = this.normalizeHrName(hrName);
+
+      if (normalizedMode === DEDUP_MODES.COMPANY) {
+        return {
+          blocked: true,
+          reason: "same_company",
+          matchedRecord: activeRecords[0],
+          companyCount,
+        };
+      }
+
+      if (normalizedMode === DEDUP_MODES.COMPANY_JOB && normTitle) {
+        const hit = activeRecords.find((r) => this._normalize(r.title) === normTitle);
+        if (hit) {
+          return {
+            blocked: true,
+            reason: "same_company_job",
+            matchedRecord: hit,
+            companyCount,
+          };
+        }
+      }
+
+      if (normalizedMode === DEDUP_MODES.COMPANY_HR && normHr) {
+        const hit = activeRecords.find(
+          (r) => this.normalizeHrName(r.hrName) === normHr
+        );
+        if (hit) {
+          return {
+            blocked: true,
+            reason: "same_company_hr",
+            matchedRecord: hit,
+            companyCount,
+          };
+        }
+      }
+
+      if (normalizedMode === DEDUP_MODES.HR_JOB && normTitle) {
+        if (normHr) {
+          const hit = activeRecords.find(
+            (r) =>
+              this._normalize(r.title) === normTitle &&
+              this.normalizeHrName(r.hrName) === normHr
+          );
+          if (hit) {
+            return {
+              blocked: true,
+              reason: "same_hr_job",
+              matchedRecord: hit,
+              companyCount,
+            };
+          }
+        } else if (stage === "detail") {
+          // 详情页仍缺失 HR 名时，仅匹配同样无 HR 名的旧同职位记录，绝不误杀其他已知 HR
+          const hit = activeRecords.find(
+            (r) =>
+              this._normalize(r.title) === normTitle &&
+              !this.normalizeHrName(r.hrName)
+          );
+          if (hit) {
+            return {
+              blocked: true,
+              reason: "same_hr_job",
+              matchedRecord: hit,
+              companyCount,
+            };
+          }
+        }
+      }
+
+      // 同公司次数上限保护（防止某家外包公司刷屏 30 个岗位耗光今日额度）
+      const limit = Math.max(0, Number(companyLimit) || 0);
+      if (limit > 0 && companyCount >= limit) {
+        return {
+          blocked: true,
+          reason: "company_limit_reached",
+          matchedRecord: activeRecords[0],
+          companyCount,
+        };
+      }
+
+      return { blocked: false, reason: "pass", matchedRecord: null, companyCount };
+    }
+
+    /** 生成面向普通用户的跳过原因提示文案 */
+    static formatBlockReason(result, { company = "", title = "", hrName = "", companyLimit = 0 } = {}) {
+      const cleanHr = this._cleanHrDisplayName(hrName);
+      switch (result?.reason) {
+        case "same_hr_job":
+          return `跳过（已投过该HR同职位）：${title || "未知职位"} @ ${company || "未知公司"}${cleanHr ? `（HR: ${cleanHr}）` : ""}`;
+        case "same_company_hr":
+          return `跳过（已投过该HR）：${title || "未知职位"} @ ${company || "未知公司"}${cleanHr ? `（HR: ${cleanHr}）` : ""}`;
+        case "same_company_job":
+          return `跳过（同公司该职位已投过）：${title || "未知职位"} @ ${company || "未知公司"}`;
+        case "same_company":
+          return `跳过（同公司不重投模式）：${company || "未知公司"}（${title || "未知职位"}）`;
+        case "company_limit_reached":
+          return `跳过（同公司已达上限 ${result.companyCount}/${companyLimit} 次，防单家刷屏）：${company || "未知公司"}（${title || "未知职位"}）`;
+        default:
+          return `跳过（命中防重投）：${title || "未知职位"} @ ${company || "未知公司"}`;
+      }
+    }
+
     /** 从 localStorage 读取全部记录（数组） */
     static getAll() {
       return StorageManager.getParsedItem(
@@ -1307,13 +1557,13 @@
       );
     }
 
-    /** 关键词搜索（公司/职位/薪资 模糊匹配，不区分大小写） */
+    /** 关键词搜索（公司/职位/HR/地点/薪资 模糊匹配，不区分大小写） */
     static search(keyword) {
       const records = this.getAll();
       const kw = this._normalize(keyword);
       if (!kw) return records;
       return records.filter((r) =>
-        `${r.company} ${r.title} ${r.salary}`
+        `${r.company} ${r.title} ${r.hrName || ""} ${r.location || ""} ${r.salary}`
           .toLowerCase()
           .includes(kw)
       );
@@ -1321,9 +1571,9 @@
 
     /**
      * 新增/更新一条投递记录
-     * - key 已存在：仅更新 lastAppliedAt，保留 firstAppliedAt
-     * - key 不存在：新建
-     * 写入后按 lastAppliedAt 倒序，并按上限裁剪
+     * - 同公司同职位但 HR 不同：独立存盘，互不覆盖（支持同一公司 5 个 HR 全部记录）
+     * - 同职位+公司+薪资且 HR 相同（或任一方缺 HR 名）：更新 lastAppliedAt 并补全缺失字段
+     * - 写入后按 lastAppliedAt 倒序，并按上限裁剪
      * @returns {boolean} 是否为新增（true）或仅更新（false）
      */
     static addRecord({ title, company, salary, location = "", hrName = "" }) {
@@ -1331,42 +1581,70 @@
         const titleStr = String(title || "").trim();
         const companyStr = String(company || "").trim();
         const salaryStr = String(salary || "").trim();
+        const cleanHrName = this._cleanHrDisplayName(hrName);
         // 职位 + 公司均为空时无法构成有效记录，跳过（薪资缺失允许记录）
         if (!titleStr && !companyStr) {
           Core.log("跳过记录：职位与公司均为空");
           return false;
         }
-        const key = this.makeKey(titleStr, companyStr, salaryStr);
+        const baseKey = this.makeKey(titleStr, companyStr, salaryStr);
+        const normHr = this.normalizeHrName(cleanHrName);
+        const fullKey = normHr
+          ? this.makeKey(titleStr, companyStr, salaryStr, normHr)
+          : baseKey;
         const records = this.getAll();
         const now = Date.now();
-        const existing = records.find((r) => r.key === key);
+
+        let existing = null;
+        if (normHr) {
+          existing =
+            records.find((r) => r.key === fullKey) ||
+            records.find((r) => {
+              const rBase = this.makeKey(r.title, r.company, r.salary);
+              if (rBase !== baseKey) return false;
+              const rHr = this.normalizeHrName(r.hrName);
+              return !rHr || rHr === normHr;
+            });
+        } else {
+          existing =
+            records.find((r) => r.key === baseKey) ||
+            records.find(
+              (r) => this.makeKey(r.title, r.company, r.salary) === baseKey
+            );
+        }
 
         if (existing) {
           existing.lastAppliedAt = now;
-          existing.location = existing.location || location;
-          existing.hrName = existing.hrName || hrName;
+          existing.location = existing.location || String(location || "").trim();
+          existing.hrName = existing.hrName || cleanHrName;
           // 若旧记录字段为空而本次有值，补齐
           if (!existing.title && titleStr) existing.title = titleStr;
           if (!existing.company && companyStr) existing.company = companyStr;
           if (!existing.salary && salaryStr) existing.salary = salaryStr;
           this._save(records);
-          Core.log(`更新已投递记录: ${titleStr || "(未知职位)"} @ ${companyStr || "(未知公司)"}`);
+          Core.log(
+            `更新已投递记录: ${titleStr || "(未知职位)"} @ ${companyStr || "(未知公司)"}${cleanHrName ? `（HR: ${cleanHrName}）` : ""}`
+          );
           return false;
         }
 
+        // 若该 baseKey 已有其他 HR 的记录，则使用带 HR 名的 fullKey，否则首次可用 baseKey 或 fullKey
+        const keyToStore = normHr ? fullKey : baseKey;
         records.push({
-          key,
+          key: keyToStore,
           title: titleStr,
           company: companyStr,
           salary: salaryStr,
           location: String(location || "").trim(),
-          hrName: String(hrName || "").trim(),
+          hrName: cleanHrName,
           firstAppliedAt: now,
           lastAppliedAt: now,
         });
 
         this._save(records);
-        Core.log(`新增已投递记录: ${titleStr || "(未知职位)"} @ ${companyStr || "(未知公司)"}（共 ${records.length} 条）`);
+        Core.log(
+          `新增已投递记录: ${titleStr || "(未知职位)"} @ ${companyStr || "(未知公司)"}${cleanHrName ? `（HR: ${cleanHrName}）` : ""}（共 ${records.length} 条）`
+        );
         return true;
       } catch (error) {
         Core.log(`新增已投递记录失败: ${error.message}`);
@@ -1408,7 +1686,7 @@
         const local = this.getAll();
         const map = new Map();
 
-        // 先放本地
+        // 先放本地（按规范 key 映射，同时建立 baseKey 回退以兼容旧版 3 段导出文件）
         for (const r of local) {
           if (r && r.key) map.set(r.key, { ...r });
         }
@@ -1418,7 +1696,21 @@
 
         for (const r of remote) {
           if (!r || !r.key) continue;
-          const cur = map.get(r.key);
+          let cur = map.get(r.key);
+          if (!cur) {
+            const remoteBase = this.makeKey(r.title, r.company, r.salary);
+            const remoteHr = this.normalizeHrName(r.hrName);
+            for (const existing of map.values()) {
+              if (this.makeKey(existing.title, existing.company, existing.salary) !== remoteBase) {
+                continue;
+              }
+              const exHr = this.normalizeHrName(existing.hrName);
+              if (!remoteHr || !exHr || remoteHr === exHr) {
+                cur = existing;
+                break;
+              }
+            }
+          }
           if (!cur) {
             map.set(r.key, { ...r });
             added++;
@@ -1673,6 +1965,17 @@
           locationKeywordMatchMode: state.locationKeywordMatchMode,
           dailyApplyLimit: state.settings.dailyApplyLimit,
           randomDelayEnabled: state.settings.randomDelayEnabled,
+          dedupMode: normalizeDedupMode(state.settings.dedupMode),
+          dedupCompanyMaxCount: Math.max(
+            0,
+            parseInt(state.settings.dedupCompanyMaxCount, 10) || 0
+          ),
+          dedupCooldownDays: Math.max(
+            0,
+            parseInt(state.settings.dedupCooldownDays, 10) || 0
+          ),
+          skipDelivered:
+            normalizeDedupMode(state.settings.dedupMode) !== DEDUP_MODES.OFF,
           communicationMode: state.settings.communicationMode,
           communicationIncludeKeywords:
             state.settings.communicationIncludeKeywords || "",
@@ -1742,6 +2045,17 @@
           "randomDelayEnabled",
           true
         );
+        state.settings.dedupMode = _resolveInitialDedupMode();
+        state.settings.dedupCompanyMaxCount = _parseStoredNonNegInt(
+          "dedupCompanyMaxCount",
+          5
+        );
+        state.settings.dedupCooldownDays = _parseStoredNonNegInt(
+          "dedupCooldownDays",
+          14
+        );
+        state.settings.skipDelivered =
+          state.settings.dedupMode !== DEDUP_MODES.OFF;
         state.settings.communicationMode =
           StorageManager.getItem("communicationMode", "new-only") || "new-only";
         state.settings.communicationIncludeKeywords =
@@ -5195,6 +5509,89 @@
       salaryChecks.append(excludeFloorLabel, allowUnparsedLabel);
       salaryCard.append(salaryRow, hardMaxRow, salaryChecks);
 
+      // ---- 4. 防重复投递策略卡片 ----
+      const dedupCard = document.createElement("div");
+      dedupCard.className = "bh-card";
+
+      const dedupHead = document.createElement("div");
+      dedupHead.className = "bh-section-head";
+      const dedupTitle = document.createElement("span");
+      dedupTitle.className = "bh-section-title";
+      dedupTitle.textContent = "防重复投递";
+      const dedupRecordsLink = document.createElement("button");
+      dedupRecordsLink.type = "button";
+      dedupRecordsLink.className = "bh-mini-link";
+      dedupRecordsLink.textContent = "已投记录";
+      dedupRecordsLink.addEventListener("click", () => showDeliveredRecordsDialog());
+      dedupHead.append(dedupTitle, dedupRecordsLink);
+
+      const dedupModeRow = document.createElement("div");
+      dedupModeRow.className = "bh-row";
+      const dedupModeSelect = document.createElement("select");
+      dedupModeSelect.id = "dedup-mode-filter";
+      dedupModeSelect.className = "bh-select bh-dedup-mode-select";
+      dedupModeSelect.style.flex = "1";
+      dedupModeSelect.innerHTML = `
+        <option value="${DEDUP_MODES.HR_JOB}">精准防重（推荐 · 同公司其他HR/新职位可投）</option>
+        <option value="${DEDUP_MODES.COMPANY_HR}">同一HR只投1次（同公司其他HR可继续投）</option>
+        <option value="${DEDUP_MODES.COMPANY_JOB}">同公司同岗位只投1次（该公司新开职位可投）</option>
+        <option value="${DEDUP_MODES.COMPANY}">严格：同公司任意岗位不重投</option>
+        <option value="${DEDUP_MODES.OFF}">不限制（仅按BOSS「立即沟通」判断）</option>
+      `;
+      dedupModeRow.append(dedupModeSelect);
+
+      const dedupGuardRow = document.createElement("div");
+      dedupGuardRow.className = "bh-row";
+      dedupGuardRow.style.gap = "6px";
+
+      const maxLabel = document.createElement("span");
+      maxLabel.textContent = "同公司最多";
+      maxLabel.style.cssText = "font-size:11.5px;color:#475569;white-space:nowrap;";
+
+      const dedupCompanyMaxInput = document.createElement("input");
+      dedupCompanyMaxInput.id = "dedup-company-max-filter";
+      dedupCompanyMaxInput.type = "number";
+      dedupCompanyMaxInput.min = "0";
+      dedupCompanyMaxInput.max = "99";
+      dedupCompanyMaxInput.step = "1";
+      dedupCompanyMaxInput.className = "bh-input bh-dedup-max-input";
+      dedupCompanyMaxInput.style.width = "50px";
+      dedupCompanyMaxInput.style.textAlign = "center";
+      dedupCompanyMaxInput.title = "同一家公司最多投递几次（防外包刷屏，填 0 表示不限）";
+
+      const maxUnit = document.createElement("span");
+      maxUnit.textContent = "次";
+      maxUnit.style.cssText = "font-size:11.5px;color:#475569;white-space:nowrap;";
+
+      const coolLabel = document.createElement("span");
+      coolLabel.textContent = "· 冷却";
+      coolLabel.style.cssText = "font-size:11.5px;color:#475569;white-space:nowrap;margin-left:2px;";
+
+      const dedupCooldownInput = document.createElement("input");
+      dedupCooldownInput.id = "dedup-cooldown-days-filter";
+      dedupCooldownInput.type = "number";
+      dedupCooldownInput.min = "0";
+      dedupCooldownInput.max = "365";
+      dedupCooldownInput.step = "1";
+      dedupCooldownInput.className = "bh-input bh-dedup-cooldown-input";
+      dedupCooldownInput.style.width = "52px";
+      dedupCooldownInput.style.textAlign = "center";
+      dedupCooldownInput.title = "超过该天数的旧记录自动解锁可重投（填 0 表示永久记住）";
+
+      const coolUnit = document.createElement("span");
+      coolUnit.textContent = "天(0不限)";
+      coolUnit.style.cssText = "font-size:11.5px;color:#64748b;white-space:nowrap;";
+
+      dedupGuardRow.append(
+        maxLabel,
+        dedupCompanyMaxInput,
+        maxUnit,
+        coolLabel,
+        dedupCooldownInput,
+        coolUnit
+      );
+      dedupCard.append(dedupHead, dedupModeRow, dedupGuardRow);
+
       // 绑定元素引用
       elements.includeInput = includeInput;
       elements.excludeInput = excludeInput;
@@ -5204,6 +5601,9 @@
       elements.salaryHardMaxInput = salaryHardMaxInput;
       elements.salaryExcludeFloorCheckbox = excludeFloorCb;
       elements.salaryAllowUnparsedCheckbox = allowUnparsedCb;
+      elements.dedupModeSelector = dedupModeSelect;
+      elements.dedupCompanyMaxInput = dedupCompanyMaxInput;
+      elements.dedupCooldownDaysInput = dedupCooldownInput;
 
       // 实时同步状态并防抖持久化
       const syncKeywordAndSalary = () => {
@@ -5223,6 +5623,18 @@
         this._autoSaveDebounced();
       };
 
+      const syncDedupFromMain = () => {
+        const mode = normalizeDedupMode(dedupModeSelect.value);
+        const maxCnt = Math.max(0, parseInt(dedupCompanyMaxInput.value, 10) || 0);
+        const coolDays = Math.max(0, parseInt(dedupCooldownInput.value, 10) || 0);
+        settings.dedupMode = mode;
+        settings.dedupCompanyMaxCount = maxCnt;
+        settings.dedupCooldownDays = coolDays;
+        settings.skipDelivered = mode !== DEDUP_MODES.OFF;
+        saveSettings();
+        syncDedupControlsUI();
+      };
+
       includeInput.addEventListener("input", syncKeywordAndSalary);
       excludeInput.addEventListener("input", syncKeywordAndSalary);
       includeModeSelect.addEventListener("change", syncKeywordAndSalary);
@@ -5231,6 +5643,9 @@
       salaryHardMaxInput.addEventListener("input", syncKeywordAndSalary);
       excludeFloorCb.addEventListener("change", syncKeywordAndSalary);
       allowUnparsedCb.addEventListener("change", syncKeywordAndSalary);
+      dedupModeSelect.addEventListener("change", syncDedupFromMain);
+      dedupCompanyMaxInput.addEventListener("input", syncDedupFromMain);
+      dedupCooldownInput.addEventListener("input", syncDedupFromMain);
 
       // 渲染城市多选卡片内容
       this.renderCitySelector();
@@ -5241,7 +5656,13 @@
         () => toggleProcess()
       );
 
-      wrapper.append(keywordCard, cityCard, salaryCard, elements.controlBtn);
+      wrapper.append(
+        keywordCard,
+        cityCard,
+        salaryCard,
+        dedupCard,
+        elements.controlBtn
+      );
       return wrapper;
     },
 
@@ -5535,6 +5956,9 @@
         elements.salaryAllowUnparsedCheckbox.checked = Boolean(
           state.salaryAllowUnparsed
         );
+      }
+      if (typeof syncDedupControlsUI === "function") {
+        syncDedupControlsUI();
       }
       if (elements.citySelectorRoot) {
         this.renderCitySelector();
@@ -5917,6 +6341,18 @@
       "aiGreetingEnabled",
       Boolean(settings.aiGreetingEnabled).toString()
     );
+    const normalizedDedupMode = normalizeDedupMode(settings.dedupMode);
+    settings.dedupMode = normalizedDedupMode;
+    settings.skipDelivered = normalizedDedupMode !== DEDUP_MODES.OFF;
+    localStorage.setItem("dedupMode", normalizedDedupMode);
+    localStorage.setItem(
+      "dedupCompanyMaxCount",
+      String(Math.max(0, parseInt(settings.dedupCompanyMaxCount, 10) || 0))
+    );
+    localStorage.setItem(
+      "dedupCooldownDays",
+      String(Math.max(0, parseInt(settings.dedupCooldownDays, 10) || 0))
+    );
     localStorage.setItem(
       "skipDelivered",
       Boolean(settings.skipDelivered).toString()
@@ -6120,35 +6556,162 @@
   }
 
   /**
-   * 构建「投递记录」面板内容（列表 + 搜索 + 清除 + WebDAV 配置 + 导入导出）
+   * 同步主面板、设置弹窗 Tab、独立投递记录弹窗中的全部防重投控件状态
+   */
+  function syncDedupControlsUI(scope = document) {
+    const root = scope && typeof scope.querySelectorAll === "function" ? scope : document;
+    const mode = normalizeDedupMode(settings.dedupMode);
+    const maxCnt = Math.max(0, parseInt(settings.dedupCompanyMaxCount, 10) || 0);
+    const coolDays = Math.max(0, parseInt(settings.dedupCooldownDays, 10) || 0);
+    const limitApplicable =
+      mode !== DEDUP_MODES.OFF && mode !== DEDUP_MODES.COMPANY;
+    const coolApplicable = mode !== DEDUP_MODES.OFF;
+
+    root.querySelectorAll(".bh-dedup-mode-select").forEach((el) => {
+      if (el.value !== mode) el.value = mode;
+    });
+    root.querySelectorAll(".bh-dedup-max-input").forEach((el) => {
+      if (document.activeElement !== el) el.value = String(maxCnt);
+      el.disabled = !limitApplicable;
+      el.style.opacity = limitApplicable ? "1" : "0.45";
+    });
+    root.querySelectorAll(".bh-dedup-cooldown-input").forEach((el) => {
+      if (document.activeElement !== el) el.value = String(coolDays);
+      el.disabled = !coolApplicable;
+      el.style.opacity = coolApplicable ? "1" : "0.45";
+    });
+
+    const descMap = {
+      [DEDUP_MODES.HR_JOB]:
+        "推荐：只跳过「同公司+同职位+同HR」；同一公司其他 HR 招同职位、或该公司新开职位都会照常投递争取机会。",
+      [DEDUP_MODES.COMPANY_HR]:
+        "同一家公司同一个 HR 只投 1 次，但该公司其他 HR 发布的岗位照常投递。",
+      [DEDUP_MODES.COMPANY_JOB]:
+        "同一家公司同一个岗位只投 1 个 HR，该公司新开的其他职位照常投递。",
+      [DEDUP_MODES.COMPANY]:
+        "严格模式：同一家公司只要在冷却期内投过任意职位，其他岗位和其他 HR 全部跳过。",
+      [DEDUP_MODES.OFF]:
+        "关闭本地拦截：只要 BOSS 页面按钮显示「立即沟通」就投递，显示「继续沟通」自动跳过。",
+    };
+    root.querySelectorAll(".bh-dedup-mode-hint").forEach((el) => {
+      el.textContent = descMap[mode] || "";
+    });
+  }
+
+  /**
+   * 构建「投递记录」面板内容（防重投策略 + 列表 + 搜索 + 清除 + WebDAV 配置 + 导入导出）
    * 返回面板根 div（调用方可继续设置 id / display）
    */
   function createDeliveredRecordsPanel() {
     const panel = document.createElement("div");
     panel.style.cssText = `display: flex; flex-direction: column; gap: 16px;`;
 
-    // ---- 查重开关区 ----
-    const skipDeliveredSettingResult = createSettingItem(
-      "跳过已投递公司",
-      "开启后对已投递过的公司不再重复投递（同公司任意职位均跳过）",
-      () => document.querySelector("#toggle-skip-delivered")
-    );
+    // ---- 防重复投递策略区 ----
+    const dedupSection = document.createElement("div");
+    dedupSection.style.cssText = `
+        border: 1px solid #e5e7eb;
+        border-radius: 10px;
+        padding: 14px;
+        background: #fff;
+    `;
 
-    const skipDeliveredSetting = skipDeliveredSettingResult.settingItem;
-    const skipDeliveredDescriptionContainer =
-      skipDeliveredSettingResult.descriptionContainer;
+    const dedupTitle = document.createElement("div");
+    dedupTitle.style.cssText = `font-weight: 600; color: #1f2937; font-size: 15px; margin-bottom: 8px;`;
+    dedupTitle.textContent = "防重复投递策略";
 
-    const skipDeliveredToggle = createToggleSwitch(
-      "skip-delivered",
-      settings.skipDelivered,
-      (checked) => {
-        settings.skipDelivered = checked;
-        state.settings.skipDelivered = checked;
-      }
-    );
+    const modeSelect = document.createElement("select");
+    modeSelect.className = "bh-dedup-mode-select";
+    modeSelect.style.cssText = `
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid #d1d5db;
+        font-size: 13px;
+        color: #1f2937;
+        background: #fff;
+        box-sizing: border-box;
+    `;
+    modeSelect.innerHTML = `
+      <option value="${DEDUP_MODES.HR_JOB}">精准防重（推荐 · 仅跳过同公司+同职位+同HR，新职位/其他HR可投）</option>
+      <option value="${DEDUP_MODES.COMPANY_HR}">同一HR只投1次（同公司其他HR可继续投）</option>
+      <option value="${DEDUP_MODES.COMPANY_JOB}">同公司同岗位只投1次（该公司新开职位可投）</option>
+      <option value="${DEDUP_MODES.COMPANY}">严格：同公司任意岗位不重投（旧版行为）</option>
+      <option value="${DEDUP_MODES.OFF}">不限制（仅按BOSS「立即沟通」按钮判断）</option>
+    `;
+    modeSelect.value = normalizeDedupMode(settings.dedupMode);
 
-    skipDeliveredDescriptionContainer.append(skipDeliveredToggle);
-    panel.append(skipDeliveredSetting);
+    const modeHint = document.createElement("div");
+    modeHint.className = "bh-dedup-mode-hint";
+    modeHint.style.cssText = `color: #6b7280; font-size: 12px; margin-top: 6px; line-height: 1.5;`;
+
+    const guardGrid = document.createElement("div");
+    guardGrid.style.cssText = `
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+        margin-top: 10px;
+    `;
+
+    const maxWrap = document.createElement("div");
+    const maxLbl = document.createElement("label");
+    maxLbl.textContent = "同公司最多投几次（0=不限，防刷屏）";
+    maxLbl.style.cssText = `display:block;color:#374151;font-size:12px;margin-bottom:4px;`;
+    const maxInput = document.createElement("input");
+    maxInput.type = "number";
+    maxInput.min = "0";
+    maxInput.max = "99";
+    maxInput.step = "1";
+    maxInput.className = "bh-dedup-max-input";
+    maxInput.value = String(settings.dedupCompanyMaxCount ?? 5);
+    maxInput.style.cssText = `
+        width: 100%;
+        padding: 7px 10px;
+        border-radius: 8px;
+        border: 1px solid #d1d5db;
+        font-size: 13px;
+        box-sizing: border-box;
+    `;
+    maxWrap.append(maxLbl, maxInput);
+
+    const coolWrap = document.createElement("div");
+    const coolLbl = document.createElement("label");
+    coolLbl.textContent = "记录冷却天数（过期自动解锁，0=永久）";
+    coolLbl.style.cssText = `display:block;color:#374151;font-size:12px;margin-bottom:4px;`;
+    const coolInput = document.createElement("input");
+    coolInput.type = "number";
+    coolInput.min = "0";
+    coolInput.max = "365";
+    coolInput.step = "1";
+    coolInput.className = "bh-dedup-cooldown-input";
+    coolInput.value = String(settings.dedupCooldownDays ?? 14);
+    coolInput.style.cssText = `
+        width: 100%;
+        padding: 7px 10px;
+        border-radius: 8px;
+        border: 1px solid #d1d5db;
+        font-size: 13px;
+        box-sizing: border-box;
+    `;
+    coolWrap.append(coolLbl, coolInput);
+
+    const handleDedupChange = () => {
+      const mode = normalizeDedupMode(modeSelect.value);
+      const maxCnt = Math.max(0, parseInt(maxInput.value, 10) || 0);
+      const coolDays = Math.max(0, parseInt(coolInput.value, 10) || 0);
+      settings.dedupMode = mode;
+      settings.dedupCompanyMaxCount = maxCnt;
+      settings.dedupCooldownDays = coolDays;
+      settings.skipDelivered = mode !== DEDUP_MODES.OFF;
+      saveSettings();
+      syncDedupControlsUI();
+    };
+    modeSelect.addEventListener("change", handleDedupChange);
+    maxInput.addEventListener("input", handleDedupChange);
+    coolInput.addEventListener("input", handleDedupChange);
+
+    guardGrid.append(maxWrap, coolWrap);
+    dedupSection.append(dedupTitle, modeSelect, modeHint, guardGrid);
+    panel.append(dedupSection);
 
     // ---- 记录列表区 ----
     const recordsSection = document.createElement("div");
@@ -6171,7 +6734,7 @@
 
     const recordsTitle = document.createElement("div");
     recordsTitle.style.cssText = `font-weight: 600; color: #1f2937; font-size: 15px;`;
-    recordsTitle.textContent = "已投递公司";
+    recordsTitle.textContent = "已投递记录";
 
     const countTip = document.createElement("span");
     countTip.className = "delivered-count-tip";
@@ -6207,7 +6770,7 @@
 
     const searchInput = document.createElement("input");
     searchInput.type = "text";
-    searchInput.placeholder = "搜索 公司 / 职位 / 薪资…";
+    searchInput.placeholder = "搜索 公司 / 职位 / HR / 薪资…";
     searchInput.className = "delivered-search-input";
     searchInput.style.cssText = `
         width: 100%;
@@ -6400,8 +6963,9 @@
     );
     panel.append(webdavSection);
 
-    // 初次渲染列表
+    // 初次渲染列表并同步防重投说明文案
     renderDeliveredRecordsInto(listContainer, "");
+    syncDedupControlsUI(panel);
 
     return panel;
   }
@@ -7762,7 +8326,7 @@
 
     _syncToggleVisual("toggle-auto-reply-mode", settings.autoReply);
     _syncToggleVisual("toggle-ai-greeting", settings.aiGreetingEnabled);
-    _syncToggleVisual("toggle-skip-delivered", settings.skipDelivered);
+    syncDedupControlsUI();
     _syncToggleVisual("toggle-auto-send-resume", settings.useAutoSendResume);
     _syncToggleVisual("toggle-exclude-headhunters", settings.excludeHeadhunters);
     _syncToggleVisual("toggle-random-delay", settings.randomDelayEnabled);
@@ -8461,15 +9025,20 @@
             return false;
           }
 
-          // 已投递公司查重：同公司任意职位均跳过
-          if (settings.skipDelivered) {
-            const companyName = (
-              card.querySelector(".company-name")?.textContent ||
-              card.querySelector("[class*='company-name']")?.textContent ||
-              card.querySelector(".company-info a")?.textContent ||
-              ""
-            ).trim();
-            if (companyName && DeliveredRecordManager.isDelivered(companyName)) {
+          // 分级防重投预过滤（卡片阶段拿不到 HR 名时绝不误杀，放行进详情页精准判）
+          const dedupMode = normalizeDedupMode(settings.dedupMode);
+          if (dedupMode !== DEDUP_MODES.OFF) {
+            const cardMeta = this.getCardJobMeta(card);
+            const cardDup = DeliveredRecordManager.checkDuplicate({
+              company: cardMeta.company,
+              title: cardMeta.title,
+              hrName: cardMeta.hrName,
+              mode: dedupMode,
+              companyLimit: settings.dedupCompanyMaxCount,
+              cooldownDays: settings.dedupCooldownDays,
+              stage: "card",
+            });
+            if (cardDup.blocked) {
               skippedDeliveredCount++;
               return false;
             }
@@ -8488,7 +9057,7 @@
         if (skippedSalary > 0) skipParts.push(`薪资 ${skippedSalary}`);
         if (skippedHeadhunter > 0) skipParts.push(`猎头 ${skippedHeadhunter}`);
         if (skippedDeliveredCount > 0)
-          skipParts.push(`已投公司 ${skippedDeliveredCount}`);
+          skipParts.push(`防重投 ${skippedDeliveredCount}`);
 
         this.log(
           `扫描 ${allCards.length} 个职位 → 命中 ${state.jobList.length} 个` +
@@ -8592,20 +9161,16 @@
         return;
       }
 
-      // 详情级查重双保险：卡片公司名可能抓不到或不一致，用详情面板的公司名再查一次
-      const detailCompany = ((await Core.getCurrentCompanyName()) || "").trim();
-      const detailTitle = Core.getPositionName() || "未知职位";
+      // 详情级信息提取与分级防重校验（先看 BOSS 按钮是否全新会话，再按精准策略判断）
+      const currentCardMeta = this.getCardJobMeta(currentCard);
+      const detailCompany = (
+        (await Core.getCurrentCompanyName()) ||
+        currentCardMeta.company ||
+        ""
+      ).trim();
+      const detailTitle = Core.getPositionName() || currentCardMeta.title || "未知职位";
       const detailLocation = Core.getJobLocation() || "";
-      if (
-        settings.skipDelivered &&
-        detailCompany &&
-        DeliveredRecordManager.isDelivered(detailCompany)
-      ) {
-        this.log(`跳过已投递公司：${detailCompany}（${detailTitle}）`);
-        state.currentIndex++;
-        UI.updateStatusBar();
-        return;
-      }
+      const detailHrName = Core.getDetailHrName() || currentCardMeta.hrName || "";
 
       state.currentIndex++;
       UI.updateStatusBar();
@@ -8619,13 +9184,37 @@
       const btnText = chatBtn.textContent.trim();
       if (btnText !== "立即沟通") {
         this.log(
-          `跳过（${btnText || "已沟通"}）：${detailTitle} @ ${detailCompany || "未知公司"}`
+          `跳过（${btnText || "已沟通"}）：${detailTitle} @ ${detailCompany || "未知公司"}${detailHrName ? `（HR: ${detailHrName}）` : ""}`
         );
         return;
       }
 
+      const activeDedupMode = normalizeDedupMode(settings.dedupMode);
+      if (activeDedupMode !== DEDUP_MODES.OFF && detailCompany) {
+        const detailDup = DeliveredRecordManager.checkDuplicate({
+          company: detailCompany,
+          title: detailTitle,
+          hrName: detailHrName,
+          mode: activeDedupMode,
+          companyLimit: settings.dedupCompanyMaxCount,
+          cooldownDays: settings.dedupCooldownDays,
+          stage: "detail",
+        });
+        if (detailDup.blocked) {
+          this.log(
+            DeliveredRecordManager.formatBlockReason(detailDup, {
+              company: detailCompany,
+              title: detailTitle,
+              hrName: detailHrName,
+              companyLimit: settings.dedupCompanyMaxCount,
+            })
+          );
+          return;
+        }
+      }
+
       this.log(
-        `正在沟通 [${state.currentIndex}/${state.jobList.length}]：${detailTitle} · ${detailSalary || "薪资未知"} @ ${detailCompany || "未知公司"}（${activeTime}）`
+        `正在沟通 [${state.currentIndex}/${state.jobList.length}]：${detailTitle} · ${detailSalary || "薪资未知"} @ ${detailCompany || "未知公司"}${detailHrName ? `（HR: ${detailHrName} · ${activeTime}）` : `（${activeTime}）`}`
       );
 
       // 暂存当前职位上下文队列（最多 20 条，支持连投多岗位不覆盖/不串 JD）
@@ -8671,11 +9260,7 @@
 
       // 列表页投递即刻落盘已投递记录 + 累计今日投递计数（不再依赖必须打开聊天页）
       try {
-        const hrName = (
-          document.querySelector(".job-boss-info .name")?.textContent ||
-          document.querySelector(".boss-info-attr")?.previousElementSibling?.textContent ||
-          ""
-        ).trim();
+        const hrName = detailHrName || Core.getDetailHrName();
         DeliveredRecordManager.addRecord({
           title: detailTitle,
           company: detailCompany,
@@ -10282,16 +10867,88 @@
       return items.length > 0 ? items[0].element : null;
     },
 
+    /** 提取单个职位卡片上的职位名、公司名与可选 HR 姓名 */
+    getCardJobMeta(card) {
+      if (!card || typeof card.querySelector !== "function") {
+        return { title: "", company: "", hrName: "" };
+      }
+      const title = (card.querySelector(".job-name")?.textContent || "").trim();
+      const company = (
+        card.querySelector(".company-name")?.textContent ||
+        card.querySelector("[class*='company-name']")?.textContent ||
+        card.querySelector(".company-info a")?.textContent ||
+        ""
+      ).trim();
+      const rawHr = (
+        card.querySelector(".boss-name")?.textContent ||
+        card.querySelector(".info-public")?.textContent ||
+        card.querySelector(".boss-info")?.textContent ||
+        ""
+      ).trim();
+      const hrName = DeliveredRecordManager._cleanHrDisplayName(rawHr);
+      return { title, company, hrName };
+    },
+
+    /**
+     * 精准提取右侧当前职位详情面板的纯净 HR 姓名（自动剥离在线/活跃标签子元素文本）
+     */
+    getDetailHrName() {
+      const extractPureName = (el) => {
+        if (!el) return "";
+        // 优先仅取直属文本节点，彻底避开内嵌的 .boss-online-tag / .boss-active-time
+        if (el.childNodes && el.childNodes.length > 0) {
+          const directText = Array.from(el.childNodes)
+            .filter((n) => n && n.nodeType === 3)
+            .map((n) => n.textContent || "")
+            .join(" ")
+            .trim();
+          const cleanedDirect = DeliveredRecordManager._cleanHrDisplayName(directText);
+          if (cleanedDirect) return cleanedDirect;
+        }
+        return DeliveredRecordManager._cleanHrDisplayName(el.textContent || "");
+      };
+
+      const selectors = [
+        ".job-detail-box .job-boss-info .name",
+        ".job-detail-container .job-boss-info .name",
+        ".job-boss-info .name",
+      ];
+      for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        const name = extractPureName(el);
+        if (name) return name;
+      }
+      const attrEl = document.querySelector(".boss-info-attr");
+      if (attrEl && attrEl.previousElementSibling) {
+        const name = extractPureName(attrEl.previousElementSibling);
+        if (name) return name;
+      }
+      return "";
+    },
+
     getPositionName() {
       try {
+        // 列表页优先读取右侧详情容器内的职位标题，避免误抓左侧第一张卡片的 .job-name
+        const detailSelectors = [
+          ".job-detail-box .job-name",
+          ".job-detail-header .job-name",
+          ".job-detail-header .name",
+          ".job-detail-container .job-name",
+        ];
+        for (const sel of detailSelectors) {
+          const el = document.querySelector(sel);
+          const txt = el?.textContent?.trim();
+          if (txt) return txt;
+        }
+
         const positionNameElement =
           Core.getCachedElement(".position-name", true) ||
-          Core.getCachedElement(".job-name", true) ||
           Core.getCachedElement(
             '[class*="position-content"] .left-content .position-name',
             true
           ) ||
           document.querySelector(".position-name") ||
+          Core.getCachedElement(".job-name", true) ||
           document.querySelector(".job-name");
 
         if (positionNameElement) {
@@ -11488,6 +12145,8 @@
   // Node.js 自动化测试导出钩子（浏览器油猴环境下 module 不存在且无测试标志，零全局污染）
   const _testExports = {
     CONFIG,
+    DEDUP_MODES,
+    normalizeDedupMode,
     state,
     parseKeywords,
     matchKeywords,
