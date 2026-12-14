@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BOSS海投助手 · 个人版
 // @namespace    https://github.com/Yangheyu123/boss-job-helper
-// @version      2.0.1
-// @description  BOSS直聘个人定制海投工具：一线优先多选城市、精准薪资区间过滤、拟人防风控与投递记录管理
+// @version      2.1.0
+// @description  BOSS直聘个人定制海投工具：一线优先多选城市、精准薪资区间过滤、防风控与智能聊天状态机（防重发/拒绝静默/求简历自动发）
 // @author       BOSS海投助手 · 个人版
 // @match        https://www.zhipin.com/web/*
 // @match        https://www.zhipin.com/*
@@ -79,6 +79,7 @@
       PENDING_JOB_CONTEXT: "pendingJobContext",
       DAILY_APPLY_COUNT: "dailyApplyCount",
       DAILY_APPLY_DATE: "dailyApplyDate",
+      CHAT_SESSIONS: "bossHelperChatSessions",
     },
     CITY_PRESETS: {
       TIER1: ["北京", "上海", "广州", "深圳"],
@@ -122,11 +123,74 @@
     // 列表页暂存职位上下文（含JD）的最大时效，超时视为过期不使用
     PENDING_JOB_CONTEXT_TTL_MS: 10 * 60 * 1000,
     STORAGE_LIMITS: {
-      PROCESSED_HRS: 500,
-      SENT_GREETINGS_HRS: 500,
-      SENT_RESUME_HRS: 300,
-      SENT_IMAGE_RESUME_HRS: 300,
+      PROCESSED_HRS: 2000,
+      SENT_GREETINGS_HRS: 2000,
+      SENT_RESUME_HRS: 2000,
+      SENT_IMAGE_RESUME_HRS: 2000,
       DELIVERED_RECORDS: 2000,
+      CHAT_SESSIONS: 3000,
+    },
+
+    CHAT: {
+      MAX_POLL_ITEMS: 60,
+      NEW_ONLY_TOP_WINDOW: 30,
+      POLL_COOLDOWN_MS: 30000,
+      POLL_ROUND_PAUSE_MS: 4000,
+      NEW_ONLY_SCAN_INTERVAL_MS: 900,
+      MESSAGE_DEBOUNCE_MS: 500,
+      SWITCH_CHAT_TIMEOUT_MS: 3500,
+      EMPTY_CHAT_RETRY_MAX: 2,
+      EMPTY_CHAT_RETRY_COOLDOWN_MS: 2500,
+      SPEED_PROFILES: {
+        fast: {
+          label: "极速",
+          clickStepMs: 8,
+          switchPollStepMs: 50,
+          switchSettleMs: 180,
+          inputPreSendMs: 25,
+          sendVerifyStepMs: 30,
+          sendVerifyClearMs: 900,
+          betweenGreetingsMs: 60,
+          txCommitSettleMs: 120,
+          afterActionMs: 180,
+          afterSkipMs: 120,
+          newOnlyScanMs: 650,
+          pollScrollWaitMs: 450,
+          pollRoundPauseMs: 3000,
+        },
+        balanced: {
+          label: "均衡（推荐）",
+          clickStepMs: 12,
+          switchPollStepMs: 70,
+          switchSettleMs: 260,
+          inputPreSendMs: 45,
+          sendVerifyStepMs: 45,
+          sendVerifyClearMs: 1100,
+          betweenGreetingsMs: 180,
+          txCommitSettleMs: 180,
+          afterActionMs: 320,
+          afterSkipMs: 200,
+          newOnlyScanMs: 900,
+          pollScrollWaitMs: 600,
+          pollRoundPauseMs: 4000,
+        },
+        safe: {
+          label: "防风控",
+          clickStepMs: 25,
+          switchPollStepMs: 100,
+          switchSettleMs: 400,
+          inputPreSendMs: 120,
+          sendVerifyStepMs: 90,
+          sendVerifyClearMs: 1400,
+          betweenGreetingsMs: 650,
+          txCommitSettleMs: 350,
+          afterActionMs: 750,
+          afterSkipMs: 380,
+          newOnlyScanMs: 1500,
+          pollScrollWaitMs: 800,
+          pollRoundPauseMs: 6000,
+        },
+      },
     },
 
     API: {
@@ -221,6 +285,14 @@
       sessionTotalMatched: 0,
     },
 
+    chatStats: {
+      introSentCount: 0,
+      resumeSentCount: 0,
+      rejectedSkippedCount: 0,
+      pollRound: 0,
+      currentAction: "待命",
+    },
+
     ui: {
       isMinimized: false,
       theme: localStorage.getItem("theme") || "light",
@@ -255,6 +327,16 @@
 
     settings: {
       useAutoSendResume: getStoredJSON("useAutoSendResume", false),
+      autoSendIntro: getStoredJSON("autoSendIntro", true),
+      onlyFollowUpUserInitiated: getStoredJSON("onlyFollowUpUserInitiated", true),
+      autoSendResumeOnRequest: getStoredJSON("autoSendResumeOnRequest", true),
+      autoSkipRejected: getStoredJSON("autoSkipRejected", true),
+      autoAgreeExchangeContact: getStoredJSON("autoAgreeExchangeContact", false),
+      chatSpeedMode: localStorage.getItem("chatSpeedMode") || "balanced",
+      chatPollMaxDepth: Math.max(
+        5,
+        parseInt(localStorage.getItem("chatPollMaxDepth") || "60", 10) || 60
+      ),
       actionDelays: {
         click: parseInt(localStorage.getItem("clickDelay") || "130"),
       },
@@ -590,13 +672,20 @@
 
     static get(selector) {
       const cached = this.cache.get(selector);
-      if (cached && Date.now() - cached.time < this.maxAge) {
+      if (
+        cached &&
+        cached.element &&
+        cached.element.isConnected &&
+        Date.now() - cached.time < this.maxAge
+      ) {
         return cached.element;
       }
 
       const element = document.querySelector(selector);
       if (element) {
         this.cache.set(selector, { element, time: Date.now() });
+      } else {
+        this.cache.delete(selector);
       }
       return element;
     }
@@ -1236,6 +1325,13 @@
 
           useAiReply: state.ai.useAiReply,
           useAutoSendResume: state.settings.useAutoSendResume,
+          autoSendIntro: state.settings.autoSendIntro,
+          onlyFollowUpUserInitiated: state.settings.onlyFollowUpUserInitiated,
+          autoSendResumeOnRequest: state.settings.autoSendResumeOnRequest,
+          autoSkipRejected: state.settings.autoSkipRejected,
+          autoAgreeExchangeContact: state.settings.autoAgreeExchangeContact,
+          chatSpeedMode: state.settings.chatSpeedMode || "balanced",
+          chatPollMaxDepth: state.settings.chatPollMaxDepth,
           useAutoSendImageResume: state.settings.useAutoSendImageResume,
           imageResumeData: state.settings.imageResumeData,
           imageResumes: state.settings.imageResumes || [],
@@ -1330,6 +1426,28 @@
             KEYWORD_MATCH_MODES.ANY
           )
         );
+        state.settings.autoSendIntro = getStoredJSON("autoSendIntro", true);
+        state.settings.onlyFollowUpUserInitiated = getStoredJSON(
+          "onlyFollowUpUserInitiated",
+          true
+        );
+        state.settings.autoSendResumeOnRequest = getStoredJSON(
+          "autoSendResumeOnRequest",
+          true
+        );
+        state.settings.autoSkipRejected = getStoredJSON("autoSkipRejected", true);
+        state.settings.autoAgreeExchangeContact = getStoredJSON(
+          "autoAgreeExchangeContact",
+          false
+        );
+        const savedSpeed = StorageManager.getItem("chatSpeedMode", "balanced");
+        state.settings.chatSpeedMode = CONFIG.CHAT.SPEED_PROFILES[savedSpeed]
+          ? savedSpeed
+          : "balanced";
+        state.settings.chatPollMaxDepth = Math.max(
+          5,
+          parseInt(StorageManager.getItem("chatPollMaxDepth", "60"), 10) || 60
+        );
 
         const imageResumes = StorageManager.getParsedItem("imageResumes", []);
         if (Array.isArray(imageResumes))
@@ -1367,6 +1485,9 @@
         );
 
         StorageManager.ensureStorageLimits();
+        if (typeof ChatSessionManager !== "undefined") {
+          ChatSessionManager.reload();
+        }
       } catch (error) {
         Core.log(`加载状态失败: ${error.message}`);
       }
@@ -1381,288 +1502,1944 @@
     }
   }
 
+  /**
+   * 聊天会话状态持久化管理器（单一真相源）
+   * 精确记录每个会话的：附带自我介绍已发标记、逐条发送进度、附件/图片简历已发标记、拒绝/不合适静默标记、上次消息指纹等
+   * - 兼容旧版 sentGreetingsHRs / sentResumeHRs / sentImageResumeHRs，自动迁移不丢历史
+   * - 每次写入与 localStorage 合并落盘，防止双标签页互相覆盖，且已发/已拒绝标记只进不退（除非手动重置）
+   */
+  class ChatSessionManager {
+    static _cache = null;
+
+    static _norm(str) {
+      return String(str || "")
+        .trim()
+        .toLowerCase()
+        .replace(/[·•]/g, "")
+        .replace(/\s+/g, " ");
+    }
+
+    static buildIdentifiers({ uid = "", hrName = "", company = "", jobTitle = "" } = {}) {
+      const nUid = this._norm(uid);
+      const nName = this._norm(hrName);
+      const nCompany = this._norm(company);
+      const nJob = this._norm(jobTitle);
+
+      const baseHrKey = nName || nCompany ? `hr:${nName}|${nCompany}` : "";
+      const fullHrKey = baseHrKey && nJob ? `${baseHrKey}|${nJob}` : "";
+      const legacyKey = nName || nCompany ? `${nName}-${nCompany}` : "";
+      const uidKey = nUid ? `uid:${nUid}` : "";
+
+      const primaryKey = uidKey || fullHrKey || baseHrKey || `unknown:${Date.now()}`;
+      const aliases = Array.from(
+        new Set([uidKey, fullHrKey, baseHrKey, legacyKey].filter(Boolean))
+      );
+
+      return {
+        primaryKey,
+        uidKey,
+        fullHrKey,
+        baseHrKey,
+        legacyKey,
+        aliases,
+      };
+    }
+
+    static _loadMap() {
+      const raw = StorageManager.getParsedItem(
+        CONFIG.STORAGE_KEYS.CHAT_SESSIONS,
+        {}
+      );
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        return {};
+      }
+      return raw;
+    }
+
+    static reload() {
+      this._cache = this._loadMap();
+      return this._cache;
+    }
+
+    static _ensureMap() {
+      if (!this._cache) {
+        this._cache = this._loadMap();
+      }
+      return this._cache;
+    }
+
+    static _mergeRecords(localRec, diskRec) {
+      if (!diskRec) return localRec;
+      if (!localRec) return diskRec;
+      const newer = (localRec.updatedAt || 0) >= (diskRec.updatedAt || 0) ? localRec : diskRec;
+      const older = newer === localRec ? diskRec : localRec;
+      const aliases = Array.from(
+        new Set([...(older.aliases || []), ...(newer.aliases || [])].filter(Boolean))
+      );
+      return {
+        ...older,
+        ...newer,
+        aliases,
+        hrName: newer.hrName || older.hrName || "",
+        company: newer.company || older.company || "",
+        jobTitle: newer.jobTitle || older.jobTitle || "",
+        initiator:
+          localRec.initiator === "user" || diskRec.initiator === "user"
+            ? "user"
+            : newer.initiator && newer.initiator !== "unknown"
+              ? newer.initiator
+              : older.initiator || "unknown",
+        introSent: Boolean(localRec.introSent || diskRec.introSent),
+        introSentCount: Math.max(
+          Number(localRec.introSentCount) || 0,
+          Number(diskRec.introSentCount) || 0
+        ),
+        introSentAt: Math.max(
+          Number(localRec.introSentAt) || 0,
+          Number(diskRec.introSentAt) || 0
+        ),
+        resumeSent: Boolean(localRec.resumeSent || diskRec.resumeSent),
+        resumeSentAt: Math.max(
+          Number(localRec.resumeSentAt) || 0,
+          Number(diskRec.resumeSentAt) || 0
+        ),
+        imageResumeSent: Boolean(localRec.imageResumeSent || diskRec.imageResumeSent),
+        imageResumeSentAt: Math.max(
+          Number(localRec.imageResumeSentAt) || 0,
+          Number(diskRec.imageResumeSentAt) || 0
+        ),
+        rejected: Boolean(localRec.rejected || diskRec.rejected),
+        rejectReason: newer.rejectReason || older.rejectReason || "",
+        rejectedAt: Math.max(
+          Number(localRec.rejectedAt) || 0,
+          Number(diskRec.rejectedAt) || 0
+        ),
+        updatedAt: Math.max(
+          Number(localRec.updatedAt) || 0,
+          Number(diskRec.updatedAt) || 0
+        ),
+      };
+    }
+
+    static _persistMap(map, skipDiskMerge = false) {
+      let merged = { ...map };
+      if (!skipDiskMerge) {
+        const disk = this._loadMap();
+        for (const [k, diskRec] of Object.entries(disk)) {
+          if (!diskRec || typeof diskRec !== "object") continue;
+          merged[k] = this._mergeRecords(merged[k], diskRec);
+        }
+      }
+
+      const entries = Object.entries(merged);
+      const limit = CONFIG.STORAGE_LIMITS.CHAT_SESSIONS || 3000;
+      if (entries.length > limit) {
+        entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+        merged = Object.fromEntries(entries.slice(0, limit));
+      }
+
+      this._cache = merged;
+      StorageManager.setItem(CONFIG.STORAGE_KEYS.CHAT_SESSIONS, merged);
+      return merged;
+    }
+
+    /**
+     * 按主键与别名查找已有会话（避免同一 HR 不同岗位误并，同时兼容旧版 key）
+     */
+    static findSession(info = {}) {
+      const map = this._loadMap();
+      this._cache = map;
+      const ids = this.buildIdentifiers(info);
+
+      // 1. 精确主键命中
+      if (ids.primaryKey && map[ids.primaryKey]) {
+        return map[ids.primaryKey];
+      }
+
+      const all = Object.values(map);
+
+      // 2. uid 精确匹配
+      if (ids.uidKey) {
+        const byUid = all.find(
+          (r) => r && (r.key === ids.uidKey || (Array.isArray(r.aliases) && r.aliases.includes(ids.uidKey)))
+        );
+        if (byUid) return byUid;
+      }
+
+      // 3. 含岗位名的精确 HR 匹配
+      if (ids.fullHrKey) {
+        const byFull = all.find(
+          (r) => r && (r.key === ids.fullHrKey || (Array.isArray(r.aliases) && r.aliases.includes(ids.fullHrKey)))
+        );
+        if (byFull) return byFull;
+      }
+
+      // 4. 同 HR + 同公司回退匹配（仅当已有记录未填岗位名或岗位名一致/互相包含时复用，避免误并同 HR 不同岗位）
+      if (ids.baseHrKey) {
+        const nJob = this._norm(info.jobTitle);
+        const candidates = all.filter(
+          (r) =>
+            r &&
+            (r.key === ids.baseHrKey ||
+              (Array.isArray(r.aliases) &&
+                (r.aliases.includes(ids.baseHrKey) ||
+                  (ids.legacyKey && r.aliases.includes(ids.legacyKey)))))
+        );
+        if (candidates.length > 0) {
+          if (!nJob) {
+            // 列表项暂无岗位名：仅当唯一命中或所有候选均已拒绝时安全返回，否则等切入读取真实岗位名
+            if (candidates.length === 1) return candidates[0];
+            const exactBase = candidates.find((r) => r.key === ids.baseHrKey);
+            if (exactBase) return exactBase;
+          } else {
+            const matched = candidates.find((r) => {
+              const rJob = this._norm(r.jobTitle);
+              return !rJob || rJob === nJob || rJob.includes(nJob) || nJob.includes(rJob);
+            });
+            if (matched) return matched;
+          }
+        }
+      }
+
+      return null;
+    }
+
+    /**
+     * 获取或创建会话记录（自动迁移旧版 Set 标记）
+     */
+    static getOrCreate(info = {}) {
+      const ids = this.buildIdentifiers(info);
+      let existing = this.findSession(info);
+      const now = Date.now();
+
+      const map = this._ensureMap();
+      // 仅当新版会话表中尚无该 HR+公司 的其他岗位记录时，才从旧版粗粒度 Set 迁移（避免同 HR 不同岗位误继承）
+      const hasManagedSibling = Boolean(
+        ids.baseHrKey &&
+          Object.values(map).some(
+            (r) =>
+              r &&
+              (!existing || r.key !== existing.key) &&
+              (r.key === ids.baseHrKey ||
+                (Array.isArray(r.aliases) &&
+                  (r.aliases.includes(ids.baseHrKey) ||
+                    (ids.legacyKey && r.aliases.includes(ids.legacyKey)))))
+          )
+      );
+
+      const allowLegacyMigration = !hasManagedSibling;
+      const legacyHitIntro =
+        allowLegacyMigration &&
+        Boolean(ids.legacyKey) &&
+        state.hrInteractions.sentGreetingsHRs.has(ids.legacyKey);
+      const legacyHitResume =
+        allowLegacyMigration &&
+        Boolean(ids.legacyKey) &&
+        state.hrInteractions.sentResumeHRs.has(ids.legacyKey);
+      const legacyHitImage =
+        allowLegacyMigration &&
+        Boolean(ids.legacyKey) &&
+        state.hrInteractions.sentImageResumeHRs.has(ids.legacyKey);
+
+      if (existing) {
+        const mergedAliases = Array.from(
+          new Set([...(existing.aliases || []), ...ids.aliases].filter(Boolean))
+        );
+        // 主键升级迁移：优先升级到 uidKey，其次从无岗位 baseHrKey 升级到含岗位 fullHrKey，并删除旧键防止同会话分裂
+        const shouldUpgradeKey =
+          (ids.uidKey && existing.key !== ids.uidKey) ||
+          (!existing.key.startsWith("uid:") &&
+            ids.fullHrKey &&
+            existing.key === ids.baseHrKey);
+        const nextKey = shouldUpgradeKey ? ids.primaryKey : existing.key;
+        const oldKey = existing.key;
+
+        const updated = {
+          ...existing,
+          key: nextKey,
+          aliases: Array.from(new Set([...mergedAliases, oldKey, nextKey].filter(Boolean))),
+          hrName: String(info.hrName || "").trim() || existing.hrName || "",
+          company: String(info.company || "").trim() || existing.company || "",
+          jobTitle: String(info.jobTitle || "").trim() || existing.jobTitle || "",
+          introSent: Boolean(existing.introSent || legacyHitIntro),
+          resumeSent: Boolean(existing.resumeSent || legacyHitResume),
+          imageResumeSent: Boolean(existing.imageResumeSent || legacyHitImage),
+          updatedAt: shouldUpgradeKey ? now : existing.updatedAt || now,
+        };
+        if (shouldUpgradeKey && oldKey && oldKey !== nextKey) {
+          delete map[oldKey];
+          map[nextKey] = updated;
+          this._persistMap(map, true);
+        } else {
+          map[updated.key] = updated;
+        }
+        return updated;
+      }
+
+      const fresh = {
+        key: ids.primaryKey,
+        aliases: ids.aliases,
+        hrName: String(info.hrName || "").trim(),
+        company: String(info.company || "").trim(),
+        jobTitle: String(info.jobTitle || "").trim(),
+        initiator: legacyHitIntro ? "user" : "unknown",
+        introSent: legacyHitIntro,
+        introSentCount: legacyHitIntro ? 1 : 0,
+        introSentAt: legacyHitIntro ? now : 0,
+        resumeSent: legacyHitResume,
+        resumeSentAt: legacyHitResume ? now : 0,
+        lastResumeAttemptAt: 0,
+        imageResumeSent: legacyHitImage,
+        imageResumeSentAt: legacyHitImage ? now : 0,
+        rejected: false,
+        rejectReason: "",
+        rejectedAt: 0,
+        lastFriendMsgSig: "",
+        lastPreviewSig: "",
+        lastCheckedAt: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      map[fresh.key] = fresh;
+      this._persistMap(map);
+      return fresh;
+    }
+
+    static update(keyOrInfo, patch = {}) {
+      const session =
+        typeof keyOrInfo === "string"
+          ? this._ensureMap()[keyOrInfo] || null
+          : this.getOrCreate(keyOrInfo);
+      if (!session) return null;
+
+      const now = Date.now();
+      const next = {
+        ...session,
+        ...patch,
+        aliases: Array.from(
+          new Set([...(session.aliases || []), ...(patch.aliases || [])].filter(Boolean))
+        ),
+        updatedAt: now,
+      };
+      const map = this._ensureMap();
+      map[next.key] = next;
+      this._persistMap(map);
+      return next;
+    }
+
+    static _syncLegacySet(session, storageKey, targetSet, limit) {
+      const legacyKey = `${this._norm(session.hrName)}-${this._norm(session.company)}`;
+      if (legacyKey && legacyKey !== "-") {
+        StorageManager.addRecordWithLimit(storageKey, legacyKey, targetSet, limit);
+      }
+    }
+
+    static markIntroProgress(sessionOrInfo, sentCount) {
+      const session =
+        typeof sessionOrInfo === "string"
+          ? this._ensureMap()[sessionOrInfo]
+          : this.getOrCreate(sessionOrInfo);
+      if (!session) return null;
+      return this.update(session.key, {
+        introSentCount: Math.max(Number(session.introSentCount) || 0, Number(sentCount) || 0),
+        introSentAt: Date.now(),
+      });
+    }
+
+    static markIntroSent(sessionOrInfo, sentCount = 1) {
+      const session =
+        typeof sessionOrInfo === "string"
+          ? this._ensureMap()[sessionOrInfo]
+          : this.getOrCreate(sessionOrInfo);
+      if (!session) return null;
+      const updated = this.update(session.key, {
+        introSent: true,
+        introSentCount: Math.max(Number(session.introSentCount) || 0, Number(sentCount) || 1),
+        introSentAt: Date.now(),
+      });
+      this._syncLegacySet(
+        updated,
+        CONFIG.STORAGE_KEYS.SENT_GREETINGS_HRS,
+        state.hrInteractions.sentGreetingsHRs,
+        CONFIG.STORAGE_LIMITS.SENT_GREETINGS_HRS
+      );
+      return updated;
+    }
+
+    static markResumeSent(sessionOrInfo) {
+      const session =
+        typeof sessionOrInfo === "string"
+          ? this._ensureMap()[sessionOrInfo]
+          : this.getOrCreate(sessionOrInfo);
+      if (!session) return null;
+      const updated = this.update(session.key, {
+        resumeSent: true,
+        resumeSentAt: Date.now(),
+      });
+      this._syncLegacySet(
+        updated,
+        CONFIG.STORAGE_KEYS.SENT_RESUME_HRS,
+        state.hrInteractions.sentResumeHRs,
+        CONFIG.STORAGE_LIMITS.SENT_RESUME_HRS
+      );
+      return updated;
+    }
+
+    static markImageResumeSent(sessionOrInfo) {
+      const session =
+        typeof sessionOrInfo === "string"
+          ? this._ensureMap()[sessionOrInfo]
+          : this.getOrCreate(sessionOrInfo);
+      if (!session) return null;
+      const updated = this.update(session.key, {
+        imageResumeSent: true,
+        imageResumeSentAt: Date.now(),
+      });
+      this._syncLegacySet(
+        updated,
+        CONFIG.STORAGE_KEYS.SENT_IMAGE_RESUME_HRS,
+        state.hrInteractions.sentImageResumeHRs,
+        CONFIG.STORAGE_LIMITS.SENT_IMAGE_RESUME_HRS
+      );
+      return updated;
+    }
+
+    static markInitiator(sessionOrInfo, initiator, extraPatch = {}) {
+      const session =
+        typeof sessionOrInfo === "string"
+          ? this._ensureMap()[sessionOrInfo]
+          : this.getOrCreate(sessionOrInfo);
+      if (!session) return null;
+      const valid = initiator === "user" || initiator === "hr" ? initiator : "unknown";
+      // 一旦曾被确认为我方发起，不降级为 unknown
+      const finalInitiator =
+        session.initiator === "user" && valid === "unknown" ? "user" : valid;
+      return this.update(session.key, {
+        initiator: finalInitiator,
+        ...extraPatch,
+      });
+    }
+
+    static markRejected(sessionOrInfo, reason = "", friendMsgSig = "") {
+      const session =
+        typeof sessionOrInfo === "string"
+          ? this._ensureMap()[sessionOrInfo]
+          : this.getOrCreate(sessionOrInfo);
+      if (!session) return null;
+      const patch = {
+        rejected: true,
+        rejectReason: String(reason || "对方已拒绝/不合适").slice(0, 60),
+        rejectedAt: Date.now(),
+      };
+      if (friendMsgSig) {
+        patch.lastFriendMsgSig = friendMsgSig;
+      }
+      return this.update(session.key, patch);
+    }
+
+    static getAll() {
+      const map = this._loadMap();
+      this._cache = map;
+      return Object.values(map).sort(
+        (a, b) => (b?.updatedAt || 0) - (a?.updatedAt || 0)
+      );
+    }
+
+    static search(keyword = "") {
+      const kw = this._norm(keyword);
+      const list = this.getAll();
+      if (!kw) return list;
+      return list.filter((s) =>
+        `${s.hrName || ""} ${s.company || ""} ${s.jobTitle || ""} ${s.rejectReason || ""}`
+          .toLowerCase()
+          .includes(kw)
+      );
+    }
+
+    static getSummaryCounts() {
+      const list = this.getAll();
+      let introSent = 0;
+      let resumeSent = 0;
+      let rejected = 0;
+      let hrInitiated = 0;
+      for (const s of list) {
+        if (s.introSent) introSent++;
+        if (s.resumeSent || s.imageResumeSent) resumeSent++;
+        if (s.rejected) rejected++;
+        if (s.initiator === "hr") hrInitiated++;
+      }
+      return { total: list.length, introSent, resumeSent, rejected, hrInitiated };
+    }
+
+    static resetSession(key) {
+      const map = this._loadMap();
+      const target = map[key];
+      if (target) {
+        const legacyKey = `${this._norm(target.hrName)}-${this._norm(target.company)}`;
+        if (legacyKey && legacyKey !== "-") {
+          state.hrInteractions.sentGreetingsHRs.delete(legacyKey);
+          state.hrInteractions.sentResumeHRs.delete(legacyKey);
+          state.hrInteractions.sentImageResumeHRs.delete(legacyKey);
+          StorageManager.setItem(
+            CONFIG.STORAGE_KEYS.SENT_GREETINGS_HRS,
+            Array.from(state.hrInteractions.sentGreetingsHRs)
+          );
+          StorageManager.setItem(
+            CONFIG.STORAGE_KEYS.SENT_RESUME_HRS,
+            Array.from(state.hrInteractions.sentResumeHRs)
+          );
+          StorageManager.setItem(
+            CONFIG.STORAGE_KEYS.SENT_IMAGE_RESUME_HRS,
+            Array.from(state.hrInteractions.sentImageResumeHRs)
+          );
+        }
+        delete map[key];
+        this._persistMap(map, true);
+        return true;
+      }
+      return false;
+    }
+
+    static clearAll() {
+      this._cache = {};
+      StorageManager.setItem(CONFIG.STORAGE_KEYS.CHAT_SESSIONS, {});
+      state.hrInteractions.sentGreetingsHRs.clear();
+      state.hrInteractions.sentResumeHRs.clear();
+      state.hrInteractions.sentImageResumeHRs.clear();
+      StorageManager.setItem(CONFIG.STORAGE_KEYS.SENT_GREETINGS_HRS, []);
+      StorageManager.setItem(CONFIG.STORAGE_KEYS.SENT_RESUME_HRS, []);
+      StorageManager.setItem(CONFIG.STORAGE_KEYS.SENT_IMAGE_RESUME_HRS, []);
+      return true;
+    }
+  }
+
+  /**
+   * 聊天消息意图与防重发分析引擎（纯函数集合，便于单测与精准复用）
+   */
+  class ChatIntentAnalyzer {
+    static normalizeText(text) {
+      return String(text || "")
+        .replace(/<[^>]*>/g, "")
+        .replace(/[\u200B-\u200D\uFEFF]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+
+    static normalizeForMatch(text) {
+      return this.normalizeText(text)
+        .toLowerCase()
+        .replace(/[\s,，.。!！?？:：;；"'""''()（）\[\]【】{}~～\-—_·、]/g, "");
+    }
+
+    static _bigramOverlap(baseNorm, candidateNorm) {
+      if (!baseNorm || !candidateNorm) return 0;
+      if (baseNorm.length < 4 || candidateNorm.length < 4) {
+        return baseNorm === candidateNorm ? 1 : 0;
+      }
+      const makeBigrams = (s) => {
+        const set = new Set();
+        for (let i = 0; i < s.length - 1; i++) {
+          set.add(s.slice(i, i + 2));
+        }
+        return set;
+      };
+      const a = makeBigrams(baseNorm);
+      const b = makeBigrams(candidateNorm);
+      if (a.size === 0) return 0;
+      let hit = 0;
+      for (const bg of a) {
+        if (b.has(bg)) hit++;
+      }
+      return hit / a.size;
+    }
+
+    /**
+     * 剔除明确的正向/试探/引述否定语境，避免“非常合适”“看看合不合适”“你说你不匹配其实很合适”被误判为拒绝
+     * 注意：严格限定必须带明确正向词或非否定前缀，绝不吞掉“不太合适/不合适/不匹配/暂不考虑”核心词干！
+     */
+    static _stripBenignContext(text) {
+      return String(text || "")
+        .replace(/["'「『“][^"'」』”]{1,24}["'」』”]/g, " ")
+        .replace(
+          /(?:不是|并非|并不是|并没有|没说|不算|别说|别觉得|你说|你觉得)(?:你|您)?(?:不太|不)?(?:合适|匹配|符合|对口|招满|不招)/g,
+          " "
+        )
+        .replace(
+          /(?:看看|看下|聊下|聊聊|评估下|了解一下|确认下)?(?:合不合适|是否合适|合适不|合适吗|适不适合|匹不匹配|是否匹配|匹配吗)/g,
+          " "
+        )
+        .replace(/如果不合适(?:也没关系|就算了|再说)?/g, " ")
+        .replace(
+          /(?<![不没未暂非太])(?<!不是)(?<!并非)(?<!并不)(?<!不算)(?<!不太)(?<!没太)(?:非常|很|挺|蛮|十分|特别|比较|高度)(?:合适|匹配)/g,
+          " "
+        )
+        .replace(
+          /(?<![不没未暂非太])(?<!不是)(?<!并非)(?<!并不)(?<!不算)(?<!不太)(?:合适|匹配)(?:的话|就行|再约)/g,
+          " "
+        )
+        .replace(/不考虑(?:加班|出差|通宵|996|大小周)/g, " ")
+        .replace(
+          /(?<![不没未暂再太])(?:可以|还|是否|愿意|会)考虑/g,
+          " "
+        )
+        .replace(
+          /(?<![不没未暂再太])考虑(?:一下|吗|过来|换城市|看机会|来我们)/g,
+          " "
+        )
+        .replace(/(?:不用|不必|没关系)(?:抱歉|不好意思)/g, " ");
+    }
+
+    /**
+     * 检测对方是否已明确拒绝 / 不合适 / 职位关闭（最高优先级）
+     * 仅评估系统提示和对方最新一轮消息（recentFriendMessages，若无则取最后 3 条），避免被遥远历史闲聊误杀
+     * @param {{ friendMessages?: string[], recentFriendMessages?: string[], systemMessages?: string[] }} input
+     * @returns {{ rejected: boolean, reason: string, source: string, matchedText: string }}
+     */
+    static analyzeRejection({
+      friendMessages = [],
+      recentFriendMessages = [],
+      systemMessages = [],
+    } = {}) {
+      const systemPatterns = [
+        { re: /标记为不合适|已将.*不合适|对方.*不合适/, label: "系统提示：不合适" },
+        { re: /职位已关闭|岗位已关闭|该职位已下线|职位已下线|职位已停招|已停止招聘/, label: "系统提示：职位已关闭" },
+        { re: /已暂停招聘|暂停招聘/, label: "系统提示：暂停招聘" },
+        { re: /无法继续沟通|已被对方屏蔽|已被对方拉黑|对方已关闭沟通/, label: "系统提示：沟通已终止" },
+      ];
+
+      for (const rawSys of systemMessages) {
+        const sys = this.normalizeText(rawSys).toLowerCase();
+        if (!sys) continue;
+        for (const p of systemPatterns) {
+          if (p.re.test(sys)) {
+            return {
+              rejected: true,
+              reason: p.label,
+              source: "system",
+              matchedText: rawSys,
+            };
+          }
+        }
+      }
+
+      const rejectPatterns = [
+        {
+          re: /(?:不太|暂不|暂时不|不是很|不是非常|不是特别|不是十分|并非很|并不|确实不|还是不|有点不|真不|实在不|不)(?:合适|适合)|(?:不太|暂不|暂时不|不怎么|不是很|不是非常|不是特别|并不)匹配|(?:经历|背景|经验|简历|目前|暂时|这边|我们).{0,6}不匹配|(?:不太|不)对口|(?:不太|不)符合(?:我们|岗位|职位|要求|条件)?|(?:不太|不)相符/,
+          label: "不合适/不匹配",
+        },
+        {
+          re: /暂不考虑|暂时不考虑|先不考虑|不考虑了|不再考虑|不太考虑|暂时不推进|暂不推进|先不推进|不推进了|无法推进|没办法推进|停止推进|终止流程|流程结束|未能通过|未通过筛选|初筛未过|初筛未通过|简历未通过|没通过面试|没通过筛选/,
+          label: "暂不考虑/未通过",
+        },
+        {
+          re: /已招满|招满了|招完了|满员了|岗位已满|职位已满|人已招满|已到岗|hc已满|hc满了|没有hc|无hc|hc暂停|暂停招聘|停止招聘|停招了|(?:这个|该|目前|暂时|这边|我们)?(?:岗位|职位)?(?:暂时)?不招了(?=$|[，。！!,.])|暂时不招|岗位已关闭|职位已关闭|岗位关闭|职位关闭|岗位已关|职位已关|岗位取消|职位取消|(?:岗位|职位|该岗位|该职位)下架了/,
+          label: "已招满/暂停招聘",
+        },
+        {
+          re: /经验不太(?:够|足|匹配|符合|对口)|经验不足|经验不够|年限不够|年限不符|学历不太符合|学历不符|学历不够|专业不对口|方向不太(?:匹配|一致|对口|符合)|方向不符|薪资超出|薪资给不到|给不到这个|预算不够|超出预算|超出薪资|期望薪资太高|期望太高/,
+          label: "条件/薪资不符",
+        },
+        {
+          re: /(?:感谢|谢谢).{0,10}(?:投递|关注|联系|简历|沟通).{0,16}(?:遗憾|抱歉|暂不|不太|未能|无法|祝您|祝你|早日找到|另寻)/,
+          label: "礼貌婉拒",
+        },
+        {
+          re: /很遗憾.{0,12}(?:未能|无法|不能|没能|不太|暂|不能推进|不匹配|不合适)|(?:抱歉|不好意思).{0,14}(?:暂时没有|目前没有|暂无合适|不太合适|不太匹配|无法推进|不能推进|招满|停招|暂不|不招|给不到)/,
+          label: "婉拒回复",
+        },
+        {
+          re: /祝(?:您|你)?(?:早日找到|求职顺利|前程似锦|找到心仪)|(?:后续|下次|以后)有机会再(?:合作|联系)/,
+          label: "婉拒祝福收尾",
+        },
+      ];
+
+      // 优先检查对方最新一轮回复（若未传入 recentFriendMessages，则检查最后 3 条）
+      const messagesToCheck =
+        recentFriendMessages && recentFriendMessages.length > 0
+          ? recentFriendMessages.slice(-5)
+          : (friendMessages || []).slice(-3);
+
+      for (let i = messagesToCheck.length - 1; i >= 0; i--) {
+        const raw = messagesToCheck[i];
+        const clean = this.normalizeText(raw).toLowerCase();
+        if (!clean) continue;
+        // 忽略明显的反问句式（如 "老板说不招了？"）
+        if (
+          /[？?]\s*$/.test(clean) &&
+          !/不太合适|不合适|不太适合|不太匹配|不匹配|招满|暂不考虑|抱歉|遗憾/.test(clean)
+        ) {
+          continue;
+        }
+
+        const sanitized = this._stripBenignContext(clean);
+        for (const p of rejectPatterns) {
+          if (p.re.test(sanitized)) {
+            return {
+              rejected: true,
+              reason: p.label,
+              source: "friend",
+              matchedText: raw,
+            };
+          }
+        }
+      }
+
+      return { rejected: false, reason: "", source: "", matchedText: "" };
+    }
+
+    /**
+     * 检测对方是否正在索要简历（先校验拒绝/无需发送，再检查对方最新求简历卡片，其次文本）
+     * @param {{ recentFriendMessages?: string[], friendMessages?: string[], cards?: Array<{text:string, cardType:string, direction?:string, isRecent?:boolean, hasAgreeBtn:boolean}> }} input
+     */
+    static analyzeResumeRequest({
+      recentFriendMessages = [],
+      friendMessages = [],
+      cards = [],
+    } = {}) {
+      const targetMessages =
+        recentFriendMessages && recentFriendMessages.length > 0
+          ? recentFriendMessages.slice(-5)
+          : (friendMessages || []).slice(-3);
+
+      // 0. 如果最近消息中已经出现拒绝意图，绝不视为索要简历（连卡片也不点！）
+      if (targetMessages.length > 0) {
+        const rejection = this.analyzeRejection({
+          recentFriendMessages: targetMessages,
+        });
+        if (rejection.rejected) {
+          return {
+            requested: false,
+            viaCard: false,
+            cardType: "",
+            card: null,
+            reason: "",
+            blockedByRejection: true,
+          };
+        }
+      }
+
+      const declineResumeRe =
+        /不用发简历|不需要简历|无需发简历|不用再发简历|简历不用发|已收到.{0,6}简历|收到.{0,6}简历|看过.{0,6}简历|已看.{0,6}简历|简历已收到|简历已看|暂时不用发|简历.{0,4}(?:发你了|发给你了|发过去了|已发给你)/;
+
+      // 如果对方最新一句明确说了“不用发简历 / 已收到简历”，连旧卡片也直接拦截
+      const latestText =
+        targetMessages.length > 0
+          ? this.normalizeText(targetMessages[targetMessages.length - 1])
+          : "";
+      if (latestText && declineResumeRe.test(latestText)) {
+        return { requested: false, viaCard: false, cardType: "", card: null, reason: "" };
+      }
+
+      // 1. 检查对方最新发出的求简历请求卡片（限定 direction !== "myself" 且 isRecent !== false）
+      for (let i = cards.length - 1; i >= 0; i--) {
+        const card = cards[i];
+        if (!card || !card.hasAgreeBtn) continue;
+        if (card.direction === "myself") continue;
+        if (card.isRecent === false) continue;
+        if (card.cardType === "resume") {
+          return {
+            requested: true,
+            viaCard: true,
+            cardType: "resume",
+            card,
+            reason: "对方发送了求简历请求卡片",
+          };
+        }
+      }
+
+      if (targetMessages.length === 0) {
+        return { requested: false, viaCard: false, cardType: "", card: null, reason: "" };
+      }
+
+      const requestPatterns = [
+        /(?:发|传|给|投|来|看|提供|发一|发个|发下|发份|发一下|发我|发过来|发来).{0,8}(?:简历|cv|resume|履历|附件)/i,
+        /(?:简历|cv|resume|履历|附件简历).{0,8}(?:发我|发过来|发一下|发一份|发个|传我|看看|看下|给一下|来一份)/i,
+        /(?:方便|可以|能否|麻烦|请|能).{0,6}(?:发|给|传|看).{0,6}(?:一份|个|下)?(?:简历|cv|附件|履历|电子版)/i,
+        /求简历|要一份简历|要个简历|要下简历|想看下?简历|看看(?:你的|您的)?简历|看下(?:你的|您的)?简历|发一份看看|发个电子版|附件简历发/,
+      ];
+
+      // 从最新一条往前检查，若对方刚说“不用发简历/已收到简历”则直接返回 false
+      for (let i = targetMessages.length - 1; i >= 0; i--) {
+        const clean = this.normalizeText(targetMessages[i]);
+        if (!clean) continue;
+        if (declineResumeRe.test(clean)) {
+          return { requested: false, viaCard: false, cardType: "", card: null, reason: "" };
+        }
+        for (const re of requestPatterns) {
+          if (re.test(clean)) {
+            return {
+              requested: true,
+              viaCard: false,
+              cardType: "",
+              card: null,
+              reason: `对方消息索要简历: "${clean.slice(0, 32)}"`,
+            };
+          }
+        }
+      }
+
+      // 合并最近连续消息处理跨句表达（例如："方便的话" + "发一份简历我看看"）
+      const joined = targetMessages.map((m) => this.normalizeText(m)).join(" ");
+      if (joined && !declineResumeRe.test(joined)) {
+        for (const re of requestPatterns) {
+          if (re.test(joined)) {
+            return {
+              requested: true,
+              viaCard: false,
+              cardType: "",
+              card: null,
+              reason: `对方连续消息索要简历: "${joined.slice(0, 32)}"`,
+            };
+          }
+        }
+      }
+
+      return { requested: false, viaCard: false, cardType: "", card: null, reason: "" };
+    }
+
+    /**
+     * 检查是否存在非简历类交换卡片（如交换微信/手机号）
+     */
+    static findContactExchangeCard(cards = []) {
+      for (let i = cards.length - 1; i >= 0; i--) {
+        const card = cards[i];
+        if (card && card.hasAgreeBtn && card.cardType === "contact") {
+          return card;
+        }
+      }
+      return null;
+    }
+
+    /**
+     * 历史消息对账：判断我方是否已发过附带自我介绍（防止刷新/清缓存/跨设备重复发）
+     */
+    static detectAlreadySentIntro(
+      myselfMessages = [],
+      greetingsList = [],
+      friendMessages = [],
+      options = {}
+    ) {
+      const configured = (greetingsList || [])
+        .map((g) => (typeof g === "string" ? g : g && g.content))
+        .map((s) => this.normalizeText(s))
+        .filter(Boolean);
+
+      const normMyself = (myselfMessages || [])
+        .map((m) => this.normalizeForMatch(m))
+        .filter(Boolean);
+
+      if (configured.length === 0) {
+        return {
+          alreadySent: true,
+          matchedCount: 0,
+          matchedIndices: [],
+          totalConfigured: 0,
+          nextStartIndex: 0,
+          reason: "未配置自我介绍文案",
+        };
+      }
+
+      const matchedIndices = [];
+      configured.forEach((gText, idx) => {
+        const gNorm = this.normalizeForMatch(gText);
+        if (!gNorm) return;
+        const headSlice = gNorm.length >= 14 ? gNorm.slice(0, 14) : gNorm;
+        const tailSlice = gNorm.length >= 14 ? gNorm.slice(-14) : gNorm;
+
+        const isHit = normMyself.some((mNorm) => {
+          if (!mNorm) return false;
+          // 短模板(<10字)要求精确相等，防止误伤短句
+          if (gNorm.length < 10) {
+            return mNorm === gNorm;
+          }
+          if (mNorm === gNorm || mNorm.includes(gNorm) || gNorm.includes(mNorm)) {
+            return true;
+          }
+          if (gNorm.length >= 14 && (mNorm.includes(headSlice) || mNorm.includes(tailSlice))) {
+            return true;
+          }
+          if (this._bigramOverlap(gNorm, mNorm) >= 0.72) {
+            return true;
+          }
+          return false;
+        });
+
+        if (isHit) {
+          matchedIndices.push(idx);
+        }
+      });
+
+      // 计算从第 0 段起连续已发出的前缀段数，便于断点精确续发而不重发已发段落
+      let contiguousMatched = 0;
+      while (matchedIndices.includes(contiguousMatched)) {
+        contiguousMatched++;
+      }
+
+      // 所有配置段落都已在历史中出现 -> 明确已发送完毕，绝不重发
+      if (matchedIndices.length >= configured.length) {
+        return {
+          alreadySent: true,
+          matchedCount: matchedIndices.length,
+          matchedIndices,
+          totalConfigured: configured.length,
+          nextStartIndex: configured.length,
+          reason: "聊天记录已包含全部附带自我介绍",
+        };
+      }
+
+      // 若明确处于断点续发进行中（introSentCount > 0 且未发完），绝不被部分匹配抢先截断，继续从断点补发剩余段落
+      if (options && options.inProgressResume) {
+        return {
+          alreadySent: false,
+          matchedCount: matchedIndices.length,
+          matchedIndices,
+          totalConfigured: configured.length,
+          nextStartIndex: Math.max(
+            Number(options.introSentCount) || 0,
+            contiguousMatched
+          ),
+          reason: "断点续发进行中，继续补发剩余段落",
+        };
+      }
+
+      // 非断点态下：若历史已有部分模板且我方已发消息数 > 配置模板总数（说明历史曾发完或已改过模板新增段落），保守视为已发防骚扰
+      if (matchedIndices.length > 0 && normMyself.length >= configured.length + 1) {
+        return {
+          alreadySent: true,
+          matchedCount: matchedIndices.length,
+          matchedIndices,
+          totalConfigured: configured.length,
+          nextStartIndex: configured.length,
+          reason: `聊天记录已包含附带自我介绍（匹配 ${matchedIndices.length}/${configured.length} 条）`,
+        };
+      }
+
+      // 成熟多轮旧对话保护（修正 P0-4：仅当我方自己已发过 >= 3 条不同消息且对方 >= 2 条时才视为用户已手动聊开的旧对话；
+      // 绝不因 HR 刚秒回 2-3 条而误判我方已发过模板！）
+      const realMyselfTexts = (myselfMessages || []).filter(
+        (m) => m && m !== "[卡片/非文本消息]"
+      );
+      if (realMyselfTexts.length >= 3 && (friendMessages || []).length >= 2) {
+        return {
+          alreadySent: true,
+          matchedCount: matchedIndices.length,
+          matchedIndices,
+          totalConfigured: configured.length,
+          nextStartIndex: configured.length,
+          reason: `已有成熟多轮对话（我方${realMyselfTexts.length}条 / 对方${friendMessages.length}条）`,
+        };
+      }
+
+      return {
+        alreadySent: false,
+        matchedCount: matchedIndices.length,
+        matchedIndices,
+        totalConfigured: configured.length,
+        nextStartIndex: contiguousMatched,
+        reason: "",
+      };
+    }
+
+    /**
+     * 历史消息对账：判断我方是否已经发送过附件简历
+     */
+    static detectAlreadySentResume({
+      myselfMessages = [],
+      systemMessages = [],
+      hasMyselfResumeCard = false,
+    } = {}) {
+      if (hasMyselfResumeCard) return true;
+      const resumeSentRe =
+        /已发送附件简历|发送了附件简历|附件简历已发送|已同意.{0,6}发送.{0,4}简历|我的附件简历|已向对方发送.{0,4}简历/;
+      for (const msg of [...myselfMessages, ...systemMessages]) {
+        const clean = this.normalizeText(msg);
+        if (clean && resumeSentRe.test(clean)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * 判断当前对话是否由求职者（我方）主动发起第一条消息
+     * 业务规则：仅当“我方先发第 1 条打招呼消息”时才接续发送模板话语；
+     * 若是 HR 主动给我打招呼（第一条为对方消息 / 我方尚未发言），绝不被动发模板话语！
+     */
+    static isUserInitiatedConversation({
+      firstSpeaker = "none",
+      myselfMessages = [],
+      friendMessages = [],
+    } = {}) {
+      if (
+        (firstSpeaker === "myself" || firstSpeaker === "none") &&
+        (myselfMessages || []).length >= 1
+      ) {
+        return {
+          userInitiated: true,
+          initiator: "user",
+          reason: "我方主动发起首条消息",
+        };
+      }
+      if (firstSpeaker === "friend") {
+        return {
+          userInitiated: false,
+          initiator: "hr",
+          reason: "对方(HR)主动打招呼，非我方发起",
+        };
+      }
+      if ((myselfMessages || []).length === 0 && (friendMessages || []).length > 0) {
+        return {
+          userInitiated: false,
+          initiator: "hr",
+          reason: "仅存在对方消息，属HR主动打招呼",
+        };
+      }
+      return {
+        userInitiated: false,
+        initiator: "unknown",
+        reason: "暂无有效首条打招呼消息",
+      };
+    }
+
+    /**
+     * 为对方消息序列生成稳定指纹，用于判断“是不是同一条已处理过的消息”
+     */
+    static buildFriendMessageSignature(friendMessages = [], cards = []) {
+      const normalized = (friendMessages || []).map((m) => this.normalizeText(m));
+      const tail = normalized.slice(-2).join("||");
+      const cardSig = (cards || [])
+        .filter((c) => c && c.hasAgreeBtn)
+        .map((c) => `${c.cardType}:${this.normalizeText(c.text).slice(0, 24)}`)
+        .join("|");
+      return `n=${normalized.length}|t=${tail}|c=${cardSig}`;
+    }
+  }
+
   class HRInteractionManager {
     /**
-     * 处理HR交互
-     * @param {string} hrKey - HR唯一标识
-     * @param {{hrName?:string, company?:string}} [context] - 由调用方已采集的字段（聊天列表项等）
-     * @returns {Promise<void>}
+     * 实时获取当前聊天消息列表容器（绝不走 5 秒陈旧 DOMCache，防止切人后读错窗口）
      */
-    static async handleHRInteraction(hrKey, context = {}) {
-      const hasResponded = await this.hasHRResponded();
-
-      if (!state.hrInteractions.sentGreetingsHRs.has(hrKey)) {
-        await this._handleFirstInteraction(hrKey, context);
-        return;
+    static getChatListContainer() {
+      const selectors = [
+        ".chat-message .im-list",
+        ".chat-record .im-list",
+        ".chat-conversation .im-list",
+        ".message-content .im-list",
+        "ul.im-list",
+        ".im-list",
+      ];
+      for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (el && el.isConnected) return el;
       }
-
-      if (
-        !state.hrInteractions.sentResumeHRs.has(hrKey) ||
-        !state.hrInteractions.sentImageResumeHRs.has(hrKey)
-      ) {
-        if (hasResponded) {
-          await this._handleFollowUpResponse(hrKey);
-        }
-        return;
-      }
-
-      await Core.aiReply();
+      return null;
     }
 
-    static async _handleFirstInteraction(hrKey, context = {}) {
-      // 检查对话记录，如果已有2条以上HR消息，说明是旧对话，不重复发送打招呼
-      const existingMessages = await this.countHRMessages();
-      if (existingMessages >= 2) {
-        Core.log(`跳过打招呼: ${hrKey}，已有${existingMessages}条对话记录`);
-        return;
-      }
+    /**
+     * 解析当前激活聊天窗口的完整消息快照与对方信息
+     */
+    static collectConversationSnapshot(fallbackContext = {}) {
+      const container = this.getChatListContainer();
+      const myselfMessages = [];
+      const friendMessages = [];
+      const systemMessages = [];
+      const recentFriendMessages = [];
+      const cards = [];
+      let hasMyselfResumeCard = false;
+      let hasMyselfImage = false;
+      let firstSpeaker = "none";
 
-      Core.log(`首次沟通: ${hrKey}`);
-      const sentGreeting = await this.sendGreetings(context);
-
-      if (sentGreeting) {
-        StorageManager.addRecordWithLimit(
-          CONFIG.STORAGE_KEYS.SENT_GREETINGS_HRS,
-          hrKey,
-          state.hrInteractions.sentGreetingsHRs,
-          CONFIG.STORAGE_LIMITS.SENT_GREETINGS_HRS
+      if (container) {
+        const items = Array.from(
+          container.querySelectorAll("li.message-item, li[class*='item-']")
         );
 
-        // 记录到「已投递公司列表」（基于 职位+公司+薪资 3 要素去重）
-        // 优先用调用方已采集的字段（聊天列表项），再回退到职位详情 DOM，最后回退到 hrKey 解析
-        try {
-          const hrName =
-            (context.hrName && context.hrName.trim()) ||
-            hrKey.split("-")[0] ||
-            "";
-          let company = (context.company && context.company.trim()) || "";
-          let title = (context.jobTitle && context.jobTitle.trim()) || "";
-          let salary = (context.salary && context.salary.trim()) || "";
-          let location = "";
+        let lastMyselfIdx = -1;
+        const parsedTimeline = [];
 
-          // 详情 DOM 字段（若页面是详情页则能读到，否则留空）
-          const domTitle = Core.getPositionName();
-          if (domTitle) title = domTitle;
-          const domCompany = await Core.getCurrentCompanyName();
-          if (domCompany) company = domCompany || company;
-          if (!salary) salary = Core.getSalary();
-          location = Core.getJobLocation();
+        items.forEach((li, idx) => {
+          const cls = String(li.className || "");
+          const isMyself =
+            cls.includes("item-myself") || cls.includes("myself");
+          const isFriend =
+            cls.includes("item-friend") || cls.includes("friend");
+          const isSystem =
+            cls.includes("item-system") ||
+            cls.includes("msg-system") ||
+            cls.includes("item-tip") ||
+            (!isMyself && !isFriend && Boolean(li.querySelector(".msg-system, .gray-tip, .chat-tip, .system-msg")));
 
-          // hrKey 形如 "张三-字节跳动"，若 company 仍空，尝试从 hrKey 回填
-          if (!company && hrKey.includes("-")) {
-            company = hrKey.split("-").slice(1).join("-") || "";
+          if (isSystem) {
+            const sysText = ChatIntentAnalyzer.normalizeText(li.textContent || "");
+            if (sysText) systemMessages.push(sysText);
+            return;
           }
 
-          DeliveredRecordManager.addRecord({
-            title,
-            company,
-            salary,
-            location,
-            hrName,
-          });
-        } catch (e) {
-          Core.log(`记录已投递信息出错（不影响主流程）: ${e.message}`);
+          if (isMyself) {
+            if (firstSpeaker === "none") firstSpeaker = "myself";
+            lastMyselfIdx = idx;
+            const resumeCard = li.querySelector(
+              ".message-card-wrap, [class*='resume-card'], [class*='attach-resume'], .item-resume"
+            );
+            const rawText = ChatIntentAnalyzer.normalizeText(
+              li.querySelector(".text span, .text, .msg-text")?.textContent ||
+                li.textContent ||
+                ""
+            );
+            if (
+              resumeCard &&
+              /简历|附件|\.pdf|\.docx?/i.test(
+                ChatIntentAnalyzer.normalizeText(resumeCard.textContent || rawText)
+              )
+            ) {
+              hasMyselfResumeCard = true;
+            }
+            if (li.querySelector("img.img-view, .image-message img, .message-img img")) {
+              hasMyselfImage = true;
+            }
+            if (rawText) {
+              myselfMessages.push(rawText);
+            } else if (li.querySelector(".message-card-wrap, .job-card, img")) {
+              myselfMessages.push("[卡片/非文本消息]");
+            }
+            return;
+          }
+
+          if (isFriend) {
+            if (firstSpeaker === "none") firstSpeaker = "friend";
+            const cardWrap = li.querySelector(".message-card-wrap, .card-wrap");
+            if (cardWrap) {
+              const cardText = ChatIntentAnalyzer.normalizeText(
+                cardWrap.textContent || ""
+              );
+              const buttons = Array.from(
+                cardWrap.querySelectorAll(".card-btn, button, a[class*='btn']")
+              );
+              const agreeBtn = buttons.find((btn) => {
+                const txt = (btn.textContent || "").trim();
+                const isDisabled =
+                  btn.disabled ||
+                  btn.classList.contains("disabled") ||
+                  btn.classList.contains("unable") ||
+                  btn.classList.contains("btn-disabled");
+                return (txt === "同意" || txt === "发送简历") && !isDisabled;
+              });
+
+              let cardType = "other";
+              if (/简历|附件/.test(cardText)) {
+                cardType = "resume";
+              } else if (/微信|电话|手机|联系方式/.test(cardText)) {
+                cardType = "contact";
+              }
+
+              cards.push({
+                idx,
+                direction: "friend",
+                isRecent: false,
+                text: cardText,
+                cardType,
+                hasAgreeBtn: Boolean(agreeBtn),
+                agreeBtn: agreeBtn || null,
+                cardEl: cardWrap,
+              });
+            }
+
+            // 读取纯文本消息（避免把卡片按钮文案“同意/拒绝”混入拒绝词判定！）
+            const textEl = li.querySelector(".text span, .text .msg-text, .text");
+            let friendText = "";
+            if (textEl && !textEl.closest(".message-card-wrap, .card-wrap")) {
+              friendText = ChatIntentAnalyzer.normalizeText(textEl.textContent || "");
+            } else if (!cardWrap) {
+              friendText = ChatIntentAnalyzer.normalizeText(li.textContent || "");
+            }
+
+            if (friendText) {
+              friendMessages.push(friendText);
+              parsedTimeline.push({ idx, text: friendText });
+            }
+          }
+        });
+
+        for (const entry of parsedTimeline) {
+          if (entry.idx > lastMyselfIdx) {
+            recentFriendMessages.push(entry.text);
+          }
+        }
+        for (const card of cards) {
+          card.isRecent = card.idx > lastMyselfIdx;
+        }
+      }
+
+      // 额外检查聊天区域之外可能挂载的“职位已关闭/已标记不合适”横幅提示
+      const bannerSelectors = [
+        ".chat-conversation .chat-tip",
+        ".chat-conversation .gray-tip",
+        ".chat-conversation .boss-tip",
+        ".chat-message .notice-bar",
+        ".chat-editor .unable-tip",
+        ".chat-editor .disabled-tip",
+      ];
+      for (const sel of bannerSelectors) {
+        const el = document.querySelector(sel);
+        if (el && Core._isElementVisible(el)) {
+          const t = ChatIntentAnalyzer.normalizeText(el.textContent || "");
+          if (t) systemMessages.push(t);
+        }
+      }
+
+      const headerInfo = Core.getActiveChatHeaderInfo();
+      const hrName =
+        headerInfo.hrName || String(fallbackContext.hrName || "").trim();
+      const company =
+        headerInfo.company || String(fallbackContext.company || "").trim();
+      const jobTitle =
+        headerInfo.jobTitle ||
+        Core.getPositionName() ||
+        String(fallbackContext.jobTitle || "").trim();
+      const salary =
+        headerInfo.salary || Core.getSalary() || String(fallbackContext.salary || "").trim();
+
+      return {
+        container,
+        uid: String(fallbackContext.uid || "").trim(),
+        hrName,
+        company,
+        jobTitle,
+        salary,
+        myselfMessages,
+        friendMessages,
+        recentFriendMessages,
+        systemMessages,
+        cards,
+        firstSpeaker,
+        hasMyselfResumeCard,
+        hasMyselfImage,
+        lastFriendSig: ChatIntentAnalyzer.buildFriendMessageSignature(
+          friendMessages,
+          cards
+        ),
+      };
+    }
+
+    /**
+     * 兼容旧入口：委托给全新状态机 processConversation
+     */
+    static async handleHRInteraction(hrKey, context = {}) {
+      const parts = String(hrKey || "").split("-");
+      const fallback = {
+        hrName: context.hrName || parts[0] || "",
+        company: context.company || parts.slice(1).join("-") || "",
+        ...context,
+      };
+      return this.processConversation(fallback);
+    }
+
+    /**
+     * 单会话统一状态机处理器：
+     * 优先级：1. 风控熔断 -> 2. 拒绝/不合适静默 -> 3. 历史自愈对账 -> 4. 岗位筛选 -> 5. 索要简历优先发简历 -> 6. 首次发自我介绍（严格仅一次） -> 7. 可选 AI 回复
+     * @returns {Promise<{action:string, session:object|null, detail?:string}>}
+     */
+    static async processConversation(context = {}, options = {}) {
+      if (!state.isRunning) {
+        return { action: "stopped", session: null };
+      }
+
+      const risk = Core.detectRiskOrLimitModal();
+      if (risk.hit) {
+        Core._stopWithAlert(risk.message, "error");
+        return { action: "risk_stopped", session: null };
+      }
+
+      const snapshot = this.collectConversationSnapshot(context);
+      const label =
+        `${snapshot.hrName || "未知HR"}` +
+        (snapshot.company ? ` @ ${snapshot.company}` : "") +
+        (snapshot.jobTitle ? `（${snapshot.jobTitle}）` : "");
+
+      const session = ChatSessionManager.getOrCreate({
+        uid: snapshot.uid,
+        hrName: snapshot.hrName,
+        company: snapshot.company,
+        jobTitle: snapshot.jobTitle,
+      });
+
+      // ---- Step 1: 拒绝 / 不合适 / 职位关闭检测（最高优先级）----
+      let currentSession = session;
+      if (state.settings.autoSkipRejected) {
+        if (currentSession.rejected) {
+          state.chatStats.rejectedSkippedCount++;
+          UI.updateStatusBar();
+          Core.log(
+            `跳过已拒绝会话：${label}（${currentSession.rejectReason || "已标记不合适"}）`,
+            "warn"
+          );
+          return { action: "skipped_rejected", session: currentSession };
         }
 
-        await this._handleResumeSending(hrKey);
-      }
-    }
-
-    static async countHRMessages() {
-      const chatContainer = DOMCache.get(".chat-message .im-list");
-      if (!chatContainer) return 0;
-      const friendMessages = chatContainer.querySelectorAll("li.message-item.item-friend");
-      return friendMessages.length;
-    }
-
-    static async _handleResumeSending(hrKey) {
-      if (
-        state.settings.useAutoSendResume &&
-        !state.hrInteractions.sentResumeHRs.has(hrKey)
-      ) {
-        const sentResume = await this.sendResume();
-        if (sentResume) {
-          StorageManager.addRecordWithLimit(
-            CONFIG.STORAGE_KEYS.SENT_RESUME_HRS,
-            hrKey,
-            state.hrInteractions.sentResumeHRs,
-            CONFIG.STORAGE_LIMITS.SENT_RESUME_HRS
+        const rejection = ChatIntentAnalyzer.analyzeRejection({
+          recentFriendMessages: snapshot.recentFriendMessages,
+          friendMessages: snapshot.friendMessages,
+          systemMessages: snapshot.systemMessages,
+        });
+        if (rejection.rejected) {
+          const updated = ChatSessionManager.markRejected(
+            currentSession.key,
+            rejection.reason,
+            snapshot.lastFriendSig
           );
+          state.chatStats.rejectedSkippedCount++;
+          UI.updateStatusBar();
+          Core.log(
+            `检测到对方拒绝/终止，已标记不再发新消息：${label}（${rejection.reason}）`,
+            "warn"
+          );
+          return { action: "marked_rejected", session: updated, detail: rejection.reason };
+        }
+      }
+
+      // ---- Step 2: 会话发起方校验（须早于历史对账，避免给 HR 主动搭讪误标 introSent）----
+      const initiation = ChatIntentAnalyzer.isUserInitiatedConversation({
+        firstSpeaker: snapshot.firstSpeaker,
+        myselfMessages: snapshot.myselfMessages,
+        friendMessages: snapshot.friendMessages,
+      });
+
+      if (initiation.initiator === "user") {
+        if (currentSession.initiator !== "user") {
+          currentSession = ChatSessionManager.markInitiator(currentSession.key, "user");
+        }
+      } else if (
+        state.settings.onlyFollowUpUserInitiated &&
+        currentSession.initiator !== "user" &&
+        !currentSession.introSent
+      ) {
+        if (initiation.initiator === "hr") {
+          currentSession = ChatSessionManager.markInitiator(currentSession.key, "hr", {
+            lastCheckedAt: Date.now(),
+            lastPreviewSig: context.previewSig || currentSession.lastPreviewSig,
+            lastFriendMsgSig: snapshot.lastFriendSig || currentSession.lastFriendMsgSig,
+          });
+          Core.log(
+            `跳过 HR 主动招呼会话：${label}（非我方先发起第1条消息，不被动发送模板话语/简历）`
+          );
+          return { action: "skipped_hr_initiated", session: currentSession };
+        }
+        if (initiation.initiator === "unknown") {
+          const nextEmptyRetries = (Number(currentSession.emptyRetryCount) || 0) + 1;
+          ChatSessionManager.update(currentSession.key, {
+            emptyRetryCount: nextEmptyRetries,
+            lastCheckedAt: Date.now(),
+            lastPreviewSig: context.previewSig || currentSession.lastPreviewSig,
+          });
+          Core.log(
+            `跳过空会话：${label}（尚未检测到我方首条打招呼消息，若为手机端刚同步将自动复检）`
+          );
+          return { action: "skipped_empty_chat", session: currentSession };
+        }
+      }
+
+      // ---- Step 3: 历史对账自愈（防刷新/跨设备重发附带自我介绍或简历，同时不拦截断点续发）----
+      const inProgressResume =
+        !currentSession.introSent && (Number(currentSession.introSentCount) || 0) > 0;
+      const introHistoryCheck = ChatIntentAnalyzer.detectAlreadySentIntro(
+        snapshot.myselfMessages,
+        state.settings.greetingsList,
+        snapshot.friendMessages,
+        {
+          inProgressResume,
+          introSentCount: currentSession.introSentCount || 0,
+        }
+      );
+      if (introHistoryCheck.alreadySent && !currentSession.introSent) {
+        currentSession = ChatSessionManager.markIntroSent(
+          currentSession.key,
+          Math.max(
+            introHistoryCheck.matchedCount,
+            introHistoryCheck.totalConfigured,
+            1
+          )
+        );
+        Core.log(
+          `历史对账：${label} ${introHistoryCheck.reason}，已补打「仅发一次」标记`
+        );
+      } else if (
+        !currentSession.introSent &&
+        introHistoryCheck.nextStartIndex > (Number(currentSession.introSentCount) || 0)
+      ) {
+        currentSession = ChatSessionManager.markIntroProgress(
+          currentSession.key,
+          introHistoryCheck.nextStartIndex
+        );
+      }
+
+      const resumeHistorySent = ChatIntentAnalyzer.detectAlreadySentResume({
+        myselfMessages: snapshot.myselfMessages,
+        systemMessages: snapshot.systemMessages,
+        hasMyselfResumeCard: snapshot.hasMyselfResumeCard,
+      });
+      if (resumeHistorySent && !currentSession.resumeSent) {
+        currentSession = ChatSessionManager.markResumeSent(currentSession.key);
+        Core.log(`历史对账：${label} 已发送过附件简历，已自动补打标记`);
+      }
+
+      // ---- Step 3: 沟通岗位关键词过滤 ----
+      if (
+        state.settings.communicationIncludeKeywords &&
+        state.settings.communicationIncludeKeywords.trim()
+      ) {
+        const includeKeywords = parseKeywords(
+          state.settings.communicationIncludeKeywords
+        );
+        const targetPos = snapshot.jobTitle || Core.getPositionName() || "";
+        const isMatch = matchKeywords(
+          targetPos,
+          includeKeywords,
+          state.settings.communicationKeywordMatchMode
+        );
+        if (!isMatch) {
+          ChatSessionManager.update(currentSession.key, {
+            lastCheckedAt: Date.now(),
+            lastPreviewSig: context.previewSig || currentSession.lastPreviewSig,
+          });
+          Core.log(
+            `跳过非目标岗位：${label}，未满足${getKeywordMatchModeLabel(
+              state.settings.communicationKeywordMatchMode
+            )}[${includeKeywords.join(", ")}]`
+          );
+          return { action: "skipped_keyword", session: currentSession };
+        }
+      }
+
+      // ---- Step 4: 对方索要简历优先处理（“那边如果要简历，你就发简历”）----
+      const resumeReq = ChatIntentAnalyzer.analyzeResumeRequest({
+        recentFriendMessages: snapshot.recentFriendMessages,
+        friendMessages: snapshot.friendMessages,
+        cards: snapshot.cards,
+      });
+
+      if (resumeReq.requested && state.settings.autoSendResumeOnRequest) {
+        let acted = false;
+
+        // 4A. 对方发来了求简历请求卡片 -> 直接点卡片上的「同意」
+        if (resumeReq.viaCard && resumeReq.card && resumeReq.card.agreeBtn) {
+          if (!currentSession.resumeSent) {
+            Core.log(`对方请求附件简历卡片，点击「同意」：${label}`, "success");
+            await Core.simulateClick(resumeReq.card.agreeBtn);
+            await Core.humanDelay(Math.max(400, state.settings.actionDelays.click * 3));
+            currentSession = ChatSessionManager.markResumeSent(currentSession.key);
+            state.chatStats.resumeSentCount++;
+            UI.updateStatusBar();
+            acted = true;
+          } else {
+            Core.log(`已发过附件简历，忽略重复求简历卡片：${label}`);
+          }
+        } else {
+          // 4B. 对方用文字索要简历 -> 发送附件简历（智能匹配岗位）及可选图片简历
+          Core.log(`${resumeReq.reason} -> 准备发送简历：${label}`, "success");
+
+          if (!currentSession.resumeSent) {
+            const resumeCooldownMs = 3 * 60 * 1000;
+            const inCooldown =
+              currentSession.lastResumeAttemptAt &&
+              Date.now() - currentSession.lastResumeAttemptAt < resumeCooldownMs &&
+              snapshot.lastFriendSig === currentSession.lastFriendMsgSig;
+            if (inCooldown) {
+              Core.log(`简历发送冷却中（上次权限受限/失败），暂不重复弹窗：${label}`);
+            } else {
+              const sentResume = await this.sendResume(snapshot.jobTitle);
+              if (sentResume) {
+                currentSession = ChatSessionManager.markResumeSent(currentSession.key);
+                state.chatStats.resumeSentCount++;
+                UI.updateStatusBar();
+                Core.log(`已成功向 ${label} 发送附件简历并标记`, "success");
+                acted = true;
+              } else {
+                currentSession = ChatSessionManager.update(currentSession.key, {
+                  lastResumeAttemptAt: Date.now(),
+                });
+              }
+            }
+          } else {
+            Core.log(`附件简历已发送过，跳过重复发送：${label}`);
+          }
+
+          if (
+            state.settings.useAutoSendImageResume &&
+            state.settings.imageResumes &&
+            state.settings.imageResumes.length > 0 &&
+            !currentSession.imageResumeSent
+          ) {
+            const sentImg = await this.sendImageResume(snapshot.jobTitle);
+            if (sentImg) {
+              currentSession = ChatSessionManager.markImageResumeSent(currentSession.key);
+              Core.log(`已成功向 ${label} 发送图片简历并标记`, "success");
+              acted = true;
+            }
+          }
+        }
+
+        ChatSessionManager.update(currentSession.key, {
+          lastFriendMsgSig: snapshot.lastFriendSig,
+          lastCheckedAt: Date.now(),
+          lastPreviewSig: context.previewSig || currentSession.lastPreviewSig,
+        });
+        return {
+          action: acted ? "sent_resume_on_request" : "resume_already_sent",
+          session: currentSession,
+        };
+      }
+
+      // 可选：非简历类交换联系方式卡片（默认关闭，用户显式开启才自动同意）
+      if (state.settings.autoAgreeExchangeContact) {
+        const contactCard = ChatIntentAnalyzer.findContactExchangeCard(snapshot.cards);
+        if (contactCard && contactCard.agreeBtn) {
+          Core.log(`按配置自动同意交换联系方式卡片：${label}`);
+          await Core.simulateClick(contactCard.agreeBtn);
+          await Core.humanDelay(350);
+          ChatSessionManager.update(currentSession.key, {
+            lastFriendMsgSig: snapshot.lastFriendSig,
+            lastCheckedAt: Date.now(),
+          });
+          return { action: "agreed_contact_card", session: currentSession };
+        }
+      }
+
+      // ---- Step 5: 首次附带自我介绍（严格每会话只发一次并落盘标记）----
+      if (
+        state.settings.autoSendIntro &&
+        !currentSession.introSent &&
+        !currentSession.rejected
+      ) {
+        const sendResult = await this.sendGreetings(
+          {
+            ...context,
+            hrName: snapshot.hrName,
+            company: snapshot.company,
+            jobTitle: snapshot.jobTitle,
+            salary: snapshot.salary,
+          },
+          {
+            sessionKey: currentSession.key,
+            startIndex: currentSession.introSentCount || 0,
+            expectedHrName: snapshot.hrName,
+            expectedCompany: snapshot.company,
+          }
+        );
+
+        if (sendResult.abortedByRejection) {
+          return { action: "marked_rejected", session: ChatSessionManager.findSession(snapshot) };
+        }
+
+        if (sendResult.completed) {
+          currentSession = ChatSessionManager.markIntroSent(
+            currentSession.key,
+            sendResult.sentCount
+          );
+          state.chatStats.introSentCount++;
+          UI.updateStatusBar();
+          Core.log(
+            `附带自我介绍已发送完成（共 ${sendResult.sentCount} 条）并永久标记：${label}`,
+            "success"
+          );
+
+          // 同步写入「已投递公司记录」
+          try {
+            DeliveredRecordManager.addRecord({
+              title: snapshot.jobTitle,
+              company: snapshot.company,
+              salary: snapshot.salary,
+              location: Core.getJobLocation(),
+              hrName: snapshot.hrName,
+            });
+          } catch (e) {
+            Core.log(`记录已投递信息出错（不影响主流程）: ${e.message}`);
+          }
+
+          // 若用户开启了首次沟通主动附带发简历/图片简历，在自我介绍后发送并标记
+          await this._handleInitialResumeSending(currentSession, snapshot.jobTitle, label);
+
+          ChatSessionManager.update(currentSession.key, {
+            lastFriendMsgSig: snapshot.lastFriendSig,
+            lastCheckedAt: Date.now(),
+            lastPreviewSig: context.previewSig || currentSession.lastPreviewSig,
+          });
+          return { action: "sent_intro", session: currentSession };
+        }
+
+        // 发送未完全成功（例如中途停止或输入框不可用）：已发段落进度已记录，不误打 introSent=true
+        return { action: "intro_incomplete", session: currentSession };
+      }
+
+      // ---- Step 6: 可选 AI 回复（默认关闭，且绝不重复回复同一条消息，绝不回复已拒绝会话）----
+      const hasNewFriendContent =
+        snapshot.recentFriendMessages.length > 0 &&
+        snapshot.lastFriendSig &&
+        snapshot.lastFriendSig !== currentSession.lastFriendMsgSig;
+
+      if (
+        state.settings.autoReply &&
+        !currentSession.rejected &&
+        hasNewFriendContent &&
+        !options.skipAiReply
+      ) {
+        const replied = await Core.aiReply(
+          snapshot.recentFriendMessages[snapshot.recentFriendMessages.length - 1]
+        );
+        if (replied) {
+          ChatSessionManager.update(currentSession.key, {
+            lastFriendMsgSig: snapshot.lastFriendSig,
+            lastCheckedAt: Date.now(),
+            lastPreviewSig: context.previewSig || currentSession.lastPreviewSig,
+          });
+          return { action: "ai_replied", session: currentSession };
+        }
+      }
+
+      // 无须发送新消息，仅更新巡检状态与对方消息指纹
+      ChatSessionManager.update(currentSession.key, {
+        lastFriendMsgSig: snapshot.lastFriendSig || currentSession.lastFriendMsgSig,
+        lastCheckedAt: Date.now(),
+        lastPreviewSig: context.previewSig || currentSession.lastPreviewSig,
+      });
+      return { action: "noop", session: currentSession };
+    }
+
+    static async _handleInitialResumeSending(session, jobTitle, label) {
+      if (!state.isRunning) return;
+      if (state.settings.useAutoSendResume && !session.resumeSent) {
+        const sentResume = await this.sendResume(jobTitle);
+        if (sentResume) {
+          ChatSessionManager.markResumeSent(session.key);
+          state.chatStats.resumeSentCount++;
+          UI.updateStatusBar();
+          Core.log(`首次沟通已自动发送附件简历并标记：${label}`, "success");
         }
       }
 
       if (
         state.settings.useAutoSendImageResume &&
-        !state.hrInteractions.sentImageResumeHRs.has(hrKey)
+        state.settings.imageResumes &&
+        state.settings.imageResumes.length > 0 &&
+        !session.imageResumeSent
       ) {
-        const sentImageResume = await this.sendImageResume();
+        const sentImageResume = await this.sendImageResume(jobTitle);
         if (sentImageResume) {
-          StorageManager.addRecordWithLimit(
-            CONFIG.STORAGE_KEYS.SENT_IMAGE_RESUME_HRS,
-            hrKey,
-            state.hrInteractions.sentImageResumeHRs,
-            CONFIG.STORAGE_LIMITS.SENT_IMAGE_RESUME_HRS
-          );
+          ChatSessionManager.markImageResumeSent(session.key);
+          Core.log(`首次沟通已自动发送图片简历并标记：${label}`, "success");
         }
       }
     }
 
-    static async _handleFollowUpResponse(hrKey) {
-      if (this.hasCardMessage()) {
-        const handled = await this.handleCardMessage(hrKey);
-        if (handled) {
-          return;
-        }
-      }
-
-      const lastMessage = await Core.getLastFriendMessageText();
-
-      if (
-        lastMessage &&
-        (lastMessage.includes("简历") || lastMessage.includes("发送简历"))
-      ) {
-        Core.log(`HR提到"简历"，发送简历: ${hrKey}`);
-
-        if (
-          state.settings.useAutoSendImageResume &&
-          !state.hrInteractions.sentImageResumeHRs.has(hrKey)
-        ) {
-          const sentImageResume = await this.sendImageResume();
-          if (sentImageResume) {
-            state.hrInteractions.sentImageResumeHRs.add(hrKey);
-            StatePersistence.saveState();
-            Core.log(`已向 ${hrKey} 发送图片简历`);
-            return;
-          }
-        }
-
-        if (!state.hrInteractions.sentResumeHRs.has(hrKey)) {
-          const sentResume = await this.sendResume();
-          if (sentResume) {
-            state.hrInteractions.sentResumeHRs.add(hrKey);
-            StatePersistence.saveState();
-            Core.log(`已向 ${hrKey} 发送简历`);
-          }
-        }
-      }
-    }
-
-    /**
-     * 发送自定义回复
-     * @param {string} replyText - 回复文本
-     * @returns {Promise<boolean>} 是否发送成功
-     */
-    static async sendCustomReply(replyText) {
-      try {
-        const inputBox = await Core.waitForElement("#chat-input");
-        if (!inputBox) {
-          Core.log("未找到聊天输入框");
-          return false;
-        }
-
-        inputBox.textContent = "";
-        inputBox.focus();
-        document.execCommand("insertText", false, replyText);
-        await Core.delay(CONFIG.OPERATION_INTERVAL / 10);
-
-        const sendButton = DOMCache.get(".btn-send");
-        if (sendButton) {
-          await Core.simulateClick(sendButton);
-        } else {
-          const enterKeyEvent = new KeyboardEvent("keydown", {
-            key: "Enter",
-            keyCode: 13,
-            code: "Enter",
-            which: 13,
-            bubbles: true,
-          });
-          inputBox.dispatchEvent(enterKeyEvent);
-        }
-
-        return true;
-      } catch (error) {
-        ErrorHandler.handle(error, 'HRInteractionManager.sendCustomReply');
-        Core.log(`发送自定义回复出错: ${error.message}`);
-        return false;
-      }
+    static async countHRMessages() {
+      const chatContainer = this.getChatListContainer();
+      if (!chatContainer) return 0;
+      const friendMessages = chatContainer.querySelectorAll(
+        "li.message-item.item-friend"
+      );
+      return friendMessages.length;
     }
 
     static async hasHRResponded() {
-      await Core.delay(state.settings.actionDelays.click);
-
-      const chatContainer = DOMCache.get(".chat-message .im-list");
+      await Core.delay(Math.min(150, state.settings.actionDelays.click || 130));
+      const chatContainer = this.getChatListContainer();
       if (!chatContainer) return false;
-
-      const friendMessages = Array.from(
-        chatContainer.querySelectorAll("li.message-item.item-friend")
+      const friendMessages = chatContainer.querySelectorAll(
+        "li.message-item.item-friend"
       );
       return friendMessages.length > 0;
     }
 
     static hasCardMessage() {
+      const snap = this.collectConversationSnapshot();
+      return snap.cards.some((c) => c.hasAgreeBtn);
+    }
+
+    /**
+     * 统计聊天容器中与目标归一化文本匹配的我方消息气泡数量（防止前一条晚到气泡冒充当前条）
+     */
+    static _countMatchingMyselfMessages(container, normTarget) {
+      if (!container || !normTarget) return 0;
+      const myItems = container.querySelectorAll("li.message-item.item-myself");
+      let matched = 0;
+      const headSlice = normTarget.length >= 12 ? normTarget.slice(0, 12) : normTarget;
+      const tailSlice = normTarget.length >= 12 ? normTarget.slice(-12) : normTarget;
+      for (const li of myItems) {
+        const textNode = li.querySelector(".text span, .text, .msg-text") || li;
+        const mNorm = ChatIntentAnalyzer.normalizeForMatch(textNode.textContent || "");
+        if (!mNorm) continue;
+        if (
+          mNorm === normTarget ||
+          (normTarget.length >= 8 &&
+            (mNorm.includes(headSlice) ||
+              mNorm.includes(tailSlice) ||
+              mNorm.includes(normTarget) ||
+              normTarget.includes(mNorm)))
+        ) {
+          matched++;
+        }
+      }
+      return matched;
+    }
+
+    static _readInputText(inputBox) {
+      if (!inputBox) return "";
+      if (
+        "value" in inputBox &&
+        (inputBox.tagName === "TEXTAREA" || inputBox.tagName === "INPUT")
+      ) {
+        return String(inputBox.value || "").trim();
+      }
+      return String(inputBox.textContent || "").trim();
+    }
+
+    static _isSendBtnDisabled(sendButton) {
+      if (!sendButton) return true;
+      return Boolean(
+        sendButton.disabled ||
+          sendButton.classList.contains("disabled") ||
+          sendButton.classList.contains("unable") ||
+          sendButton.classList.contains("btn-disabled")
+      );
+    }
+
+    static _writeInputText(inputBox, textToSend) {
+      inputBox.focus();
+      if (
+        "value" in inputBox &&
+        (inputBox.tagName === "TEXTAREA" || inputBox.tagName === "INPUT")
+      ) {
+        inputBox.value = textToSend;
+        inputBox.dispatchEvent(new Event("input", { bubbles: true }));
+        inputBox.dispatchEvent(new Event("change", { bubbles: true }));
+        return;
+      }
+
+      inputBox.textContent = "";
+      // 显式将选区光标定位到输入框内部，避免 execCommand 写入偏移或静默失效
       try {
-        const chatContainer = DOMCache.get(".chat-message .im-list");
-        if (!chatContainer) return false;
+        if (
+          typeof window.getSelection === "function" &&
+          typeof document.createRange === "function"
+        ) {
+          const range = document.createRange();
+          range.selectNodeContents(inputBox);
+          range.collapse(false);
+          const sel = window.getSelection();
+          if (sel) {
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+      } catch (_) {}
 
-        const friendMessages = Array.from(
-          chatContainer.querySelectorAll("li.message-item.item-friend")
+      let inserted = false;
+      try {
+        if (typeof document.execCommand === "function") {
+          inserted = document.execCommand("insertText", false, textToSend);
+        }
+      } catch (_) {
+        inserted = false;
+      }
+
+      const afterInsert = String(inputBox.textContent || "").trim();
+      if (!inserted || afterInsert !== textToSend) {
+        inputBox.textContent = textToSend;
+      }
+
+      try {
+        inputBox.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            data: textToSend,
+            inputType: "insertText",
+          })
         );
-        if (friendMessages.length === 0) return false;
-
-        const lastMessageEl = friendMessages[friendMessages.length - 1];
-        const cardWrap = lastMessageEl.querySelector(".message-card-wrap");
-        return cardWrap !== null;
-      } catch (error) {
-        Core.log(`检测卡片消息出错: ${error.message}`);
-        return false;
+      } catch (_) {
+        inputBox.dispatchEvent(new Event("input", { bubbles: true }));
       }
     }
 
-    static async handleCardMessage(hrKey) {
+    /**
+     * 向当前聊天输入框原子级安全发送单条消息：
+     * - 显式选区写入 + 等待发送按钮解锁（含 btn-disabled 检测）
+     * - 内容级强落地校验（匹配本条文本的气泡计数严格 +1，杜绝前一条晚到气泡误判）
+     * - 校验超时放宽至 3500ms，未落地时先复查气泡防重发再自动重试 1 次
+     * @param {string} replyText - 回复文本
+     * @param {object} [opts] - 可选参数 { maxRetries?: number }
+     * @returns {Promise<boolean>} 是否真实发送落地
+     */
+    static async sendCustomReply(replyText, opts = {}) {
       try {
-        const chatContainer = DOMCache.get(".chat-message .im-list");
-        if (!chatContainer) {
-          Core.log("未找到聊天容器");
-          return false;
-        }
+        const textToSend = String(replyText || "").trim();
+        if (!textToSend) return false;
 
-        const friendMessages = Array.from(
-          chatContainer.querySelectorAll("li.message-item.item-friend")
+        const maxRetries = Math.max(
+          0,
+          Number.isFinite(Number(opts.maxRetries)) ? Number(opts.maxRetries) : 1
         );
-        if (friendMessages.length === 0) {
-          Core.log("未找到HR消息");
-          return false;
-        }
+        const normTarget = ChatIntentAnalyzer.normalizeForMatch(textToSend);
+        const speedProfile = Core.getChatSpeedProfile();
 
-        const lastMessageEl = friendMessages[friendMessages.length - 1];
-        const cardButtons = lastMessageEl.querySelectorAll(".card-btn");
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          if (!state.isRunning) return false;
 
-        if (!cardButtons || cardButtons.length === 0) {
-          Core.log("未找到卡片按钮");
-          return false;
-        }
+          const inputBox = await Core.waitForElement(() => {
+            return (
+              document.querySelector("#chat-input") ||
+              document.querySelector(".chat-input") ||
+              document.querySelector('.chat-editor [contenteditable="true"]')
+            );
+          }, 3500);
 
-        for (const btn of cardButtons) {
-          if (btn.textContent.trim() === "同意") {
-            await Core.simulateClick(btn);
-            await Core.delay(state.settings.actionDelays.click);
+          if (!inputBox) {
+            Core.log("未找到聊天输入框，跳过发送", "warn");
+            return false;
+          }
+
+          const beforeContainer = this.getChatListContainer();
+          const beforeCount = beforeContainer
+            ? beforeContainer.querySelectorAll("li.message-item.item-myself").length
+            : 0;
+          const beforeMatchCount = this._countMatchingMyselfMessages(
+            beforeContainer,
+            normTarget
+          );
+
+          this._writeInputText(inputBox, textToSend);
+
+          // 等待至少 inputPreSendMs，并轮询等待发送按钮解除禁用（最长 360ms；按钮一解锁即刻发送）
+          const preStart = Date.now();
+          const minPreWait = Math.max(15, speedProfile.inputPreSendMs || 45);
+          const maxPreWait = Math.max(minPreWait + 220, 360);
+          let sendButton = null;
+          let btnDisabled = true;
+
+          while (Date.now() - preStart < maxPreWait) {
+            if (!state.isRunning) return false;
+            sendButton =
+              document.querySelector(".btn-send") ||
+              document.querySelector("button.btn-v2.btn-sure-v2");
+            btnDisabled = this._isSendBtnDisabled(sendButton);
+            if (!btnDisabled && Date.now() - preStart >= minPreWait) {
+              break;
+            }
+            await Core.delay(25);
+          }
+
+          // 若发送按钮仍处于禁用态，补发一次 input 唤醒 Vue 响应
+          if (btnDisabled && sendButton) {
+            try {
+              inputBox.dispatchEvent(new Event("input", { bubbles: true }));
+            } catch (_) {}
+            await Core.delay(90);
+            btnDisabled = this._isSendBtnDisabled(sendButton);
+          }
+
+          let usedSendBtn = false;
+          if (sendButton && !btnDisabled) {
+            usedSendBtn = true;
+            await Core.simulateClick(sendButton);
+            // 重试轮额外补一次原生 click 兜底（防止部分浏览器忽略合成事件）
+            if (attempt > 0 && typeof sendButton.click === "function") {
+              await Core.delay(50);
+              if (this._readInputText(inputBox)) {
+                try {
+                  sendButton.click();
+                } catch (_) {}
+              }
+            }
+          } else {
+            const enterKeyEvent = new KeyboardEvent("keydown", {
+              key: "Enter",
+              keyCode: 13,
+              code: "Enter",
+              which: 13,
+              bubbles: true,
+            });
+            inputBox.dispatchEvent(enterKeyEvent);
+          }
+
+          // 内容级强落地校验（最长等待 3500ms；气泡一上屏即毫秒级返回，绝不盲目提前放行）
+          const checkStart = Date.now();
+          const verifyTimeoutMs = 3500;
+          const clearFallbackMs = Math.max(600, speedProfile.sendVerifyClearMs || 1200);
+
+          while (Date.now() - checkStart < verifyTimeoutMs) {
+            if (!state.isRunning) return false;
+            await Core.delay(speedProfile.sendVerifyStepMs || 80);
+
+            const elapsed = Date.now() - checkStart;
+            const container = this.getChatListContainer();
+            const curVal = this._readInputText(inputBox);
+
+            if (container) {
+              const myItems = container.querySelectorAll("li.message-item.item-myself");
+              const curMatchCount = this._countMatchingMyselfMessages(
+                container,
+                normTarget
+              );
+
+              // 1. 最高置信度：包含本条正文的新我方气泡已渲染上屏 -> 立刻确认
+              if (curMatchCount > beforeMatchCount) {
+                return true;
+              }
+
+              // 2. 次高置信度：气泡数量确实新增且输入框已清空，且已稳定 >= 550ms（兼容平台转义/截断文本）
+              if (myItems.length > beforeCount && !curVal && elapsed >= 550) {
+                return true;
+              }
+
+              // 3. 极端 DOM 改版兜底：仅当页面完全检测不到 item-myself 节点（beforeCount===0）且按钮已清空输入框超过 clearFallbackMs
+              if (
+                beforeCount === 0 &&
+                myItems.length === 0 &&
+                !curVal &&
+                usedSendBtn &&
+                elapsed >= clearFallbackMs
+              ) {
+                return true;
+              }
+            } else if (!curVal && usedSendBtn && elapsed >= clearFallbackMs) {
+              return true;
+            }
+          }
+
+          // 超时前再复核一次气泡是否已上屏，避免边界时刻重复发送
+          const finalContainer = this.getChatListContainer();
+          if (
+            finalContainer &&
+            this._countMatchingMyselfMessages(finalContainer, normTarget) >
+              beforeMatchCount
+          ) {
             return true;
+          }
+
+          if (attempt < maxRetries && state.isRunning) {
+            const risk = Core.detectRiskOrLimitModal();
+            if (risk.hit) {
+              Core._stopWithAlert(risk.message, "error");
+              return false;
+            }
+            Core.log(
+              `消息发送暂未确认落地，等待 450ms 后自动重试（第 ${attempt + 1}/${maxRetries} 次）`,
+              "warn"
+            );
+            await Core.delay(450);
           }
         }
 
-        Core.log(`未找到"同意"按钮`);
+        Core.log("消息发送后未检测到气泡落地，判定为发送失败", "warn");
         return false;
       } catch (error) {
-        Core.log(`处理卡片消息出错: ${error.message}`);
+        ErrorHandler.handle(error, "HRInteractionManager.sendCustomReply");
+        Core.log(`发送消息出错: ${error.message}`, "error");
         return false;
       }
     }
 
     /**
      * 根据职位JD用AI微调打招呼语
-     * @param {string} baseGreeting - 原始打招呼语
-     * @param {{jobTitle?:string, jd?:string}} context - 职位上下文
-     * @returns {Promise<string|null>} 微调后的打招呼语；失败/超时/输出异常返回 null，调用方回退原文
      */
     static async tailorGreetingWithAI(baseGreeting, context = {}) {
       try {
@@ -1704,81 +3481,164 @@
         }
         return cleaned;
       } catch (error) {
-        ErrorHandler.handle(error, 'HRInteractionManager.tailorGreetingWithAI');
-        Core.log(`AI微调打招呼语出错: ${error.message}`);
+        ErrorHandler.handle(error, "HRInteractionManager.tailorGreetingWithAI");
         return null;
       }
     }
 
     /**
-     * 逐条发送打招呼语
-     * @param {{jobTitle?:string, company?:string, salary?:string, jd?:string}} [context] - 职位上下文（含JD时首条打招呼语AI微调）
-     * @returns {Promise<boolean>} 是否发送成功
+     * 逐条发送附带自我介绍（支持断点续发、逐条落盘、每条前防切换与防拒绝复查）
+     * @returns {Promise<{completed:boolean, sentCount:number, abortedByRejection?:boolean}>}
      */
-    static async sendGreetings(context = {}) {
+    static async sendGreetings(context = {}, opts = {}) {
       try {
-        if (
-          !state.settings.greetingsList ||
-          state.settings.greetingsList.length === 0
-        ) {
-          return false;
+        const validItems = (state.settings.greetingsList || [])
+          .map((g) => String((g && g.content) || "").trim())
+          .filter(Boolean);
+
+        if (validItems.length === 0) {
+          return { completed: false, sentCount: 0 };
         }
 
-        let firstSentDone = false;
-        for (let i = 0; i < state.settings.greetingsList.length; i++) {
-          const greeting = state.settings.greetingsList[i];
-          if (!greeting.content || !greeting.content.trim()) {
-            continue;
-          }
-          let content = greeting.content;
+        const startIndex = Math.max(0, Number(opts.startIndex) || 0);
+        if (startIndex >= validItems.length) {
+          return { completed: true, sentCount: validItems.length };
+        }
 
-          // 仅微调实际发送的第一条打招呼语；AI失败/超时自动回退原文
+        let sentCount = startIndex;
+        let firstSentDone = startIndex > 0;
+
+        for (let i = startIndex; i < validItems.length; i++) {
+          if (!state.isRunning) {
+            return { completed: false, sentCount };
+          }
+
+          // 发送每条前核验：风控弹窗、当前窗口是否被用户切走、对方是否刚发了拒绝消息
+          const risk = Core.detectRiskOrLimitModal();
+          if (risk.hit) {
+            Core._stopWithAlert(risk.message, "error");
+            return { completed: false, sentCount };
+          }
+
+          if (opts.expectedHrName) {
+            const rightHeader = Core.getRightPaneHeaderInfo();
+            const exp = opts.expectedHrName.toLowerCase();
+            const curName = (rightHeader.hrName || "").toLowerCase();
+            const curRaw = (rightHeader.rawHeaderText || "").toLowerCase();
+            const stillMatched =
+              !curName ||
+              curName === exp ||
+              curName.includes(exp) ||
+              exp.includes(curName) ||
+              (curRaw && curRaw.includes(exp));
+            if (!stillMatched) {
+              Core.log(
+                `检测到当前聊天窗口已切换为 ${rightHeader.hrName}，中止向 ${opts.expectedHrName} 发送剩余自我介绍`,
+                "warn"
+              );
+              return { completed: false, sentCount };
+            }
+          }
+
+          if (state.settings.autoSkipRejected) {
+            const liveSnap = this.collectConversationSnapshot(context);
+            const liveReject = ChatIntentAnalyzer.analyzeRejection({
+              recentFriendMessages: liveSnap.recentFriendMessages,
+              friendMessages: liveSnap.friendMessages,
+              systemMessages: liveSnap.systemMessages,
+            });
+            if (liveReject.rejected) {
+              if (opts.sessionKey) {
+                ChatSessionManager.markRejected(
+                  opts.sessionKey,
+                  liveReject.reason,
+                  liveSnap.lastFriendSig
+                );
+              }
+              Core.log(
+                `发送前检测到对方刚拒绝（${liveReject.reason}），立刻停止发送后续消息`,
+                "warn"
+              );
+              return { completed: false, sentCount, abortedByRejection: true };
+            }
+          }
+
+          let content = validItems[i];
+
+          // 仅微调实际发送的第一条打招呼语；未配置 token 或失败自动静默回退原文
           if (
             !firstSentDone &&
             state.settings.aiGreetingEnabled &&
-            context.jd
+            context.jd &&
+            (localStorage.getItem("sparkAuthToken") || "").trim()
           ) {
             const tailored = await this.tailorGreetingWithAI(content, context);
             if (tailored) {
               content = tailored;
-              Core.log(`AI已按JD微调打招呼语：${content}`);
-            } else {
-              Core.log("AI微调打招呼语未生效，使用原始打招呼语");
+              Core.log(`AI已按JD微调打招呼语：${content.slice(0, 40)}...`);
             }
           }
           firstSentDone = true;
 
-          Core.log(
-            `发送自我介绍：第${i + 1}条/共${state.settings.greetingsList.length}条`
-          );
-          await this.sendCustomReply(content);
-          await Core.delay(state.settings.actionDelays.click);
+          Core.log(`发送附带自我介绍：第 ${i + 1}/${validItems.length} 条`);
+          const ok = await this.sendCustomReply(content, { maxRetries: 1 });
+          if (!ok) {
+            Core.log(
+              `第 ${i + 1}/${validItems.length} 条自我介绍发送失败，保留进度（已发 ${sentCount} 条）等待后续断点续发`,
+              "warn"
+            );
+            return { completed: false, sentCount };
+          }
+
+          sentCount = i + 1;
+          if (opts.sessionKey) {
+            ChatSessionManager.markIntroProgress(opts.sessionKey, sentCount);
+          }
+
+          if (i < validItems.length - 1) {
+            const speedProfile = Core.getChatSpeedProfile();
+            if (state.settings.chatSpeedMode === "fast") {
+              await Core.delay(speedProfile.betweenGreetingsMs);
+            } else {
+              await Core.humanDelay(speedProfile.betweenGreetingsMs);
+            }
+          }
         }
 
-        return true;
+        // 事务提交收尾（Commit Barrier）：所有自定义条全部确认上屏后留短缓冲，确保末条请求完整送达再允许切换下一会话
+        if (sentCount > startIndex && state.isRunning) {
+          const commitSettleMs = Core.getChatSpeedProfile().txCommitSettleMs || 180;
+          await Core.delay(commitSettleMs);
+        }
+
+        return { completed: sentCount >= validItems.length, sentCount };
       } catch (error) {
-        Core.log(`发送自我介绍出错: ${error.message}`);
-        return false;
+        Core.log(`发送自我介绍出错: ${error.message}`, "error");
+        return { completed: false, sentCount: 0 };
       }
     }
 
     static _findMatchingResume(resumeItems, positionName) {
       try {
-        const positionNameLower = positionName.toLowerCase();
+        const positionNameLower = String(positionName || "").toLowerCase();
+        if (!positionNameLower) return null;
         const twoCharKeywords = Core.extractTwoCharKeywords(positionNameLower);
 
         for (const keyword of twoCharKeywords) {
           for (const item of resumeItems) {
-            const resumeNameElement = item.querySelector(".resume-name");
+            const resumeNameElement =
+              item.querySelector(".resume-name") ||
+              item.querySelector("[class*='name']") ||
+              item;
             if (!resumeNameElement) continue;
 
-            const resumeName = resumeNameElement.textContent
+            const resumeName = (resumeNameElement.textContent || "")
               .trim()
               .toLowerCase();
 
             if (resumeName.includes(keyword)) {
-              const resumeNameText = resumeNameElement.textContent.trim();
-              Core.log(`智能匹配: "${resumeNameText}" 依据: "${keyword}"`);
+              const resumeNameText = (resumeNameElement.textContent || "").trim();
+              Core.log(`智能匹配附件简历: "${resumeNameText}"（依据: "${keyword}"）`);
               return item;
             }
           }
@@ -1791,60 +3651,97 @@
       }
     }
 
-    static async sendResume() {
+    static async sendResume(positionNameHint = "") {
       try {
         const resumeBtn = await Core.waitForElement(() => {
-          return [...document.querySelectorAll(".toolbar-btn")].find(
-            (el) => el.textContent.trim() === "发简历"
-          );
-        });
+          const candidates = [
+            ...document.querySelectorAll(".toolbar-btn, .btn-resume, [class*='toolbar'] span, [class*='toolbar'] a"),
+          ];
+          return candidates.find((el) => {
+            const text = (el.textContent || "").trim();
+            return text === "发简历" || text === "发送简历";
+          });
+        }, 3000);
 
         if (!resumeBtn) {
-          Core.log("无法发送简历，未找到发简历按钮");
+          Core.log("无法发送简历，未找到「发简历」按钮", "warn");
           return false;
         }
 
-        if (resumeBtn.classList.contains("unable")) {
-          Core.log("对方未回复，您无权发送简历");
+        if (
+          resumeBtn.classList.contains("unable") ||
+          resumeBtn.classList.contains("disabled") ||
+          resumeBtn.closest(".unable, .disabled") ||
+          resumeBtn.disabled
+        ) {
+          Core.log("当前「发简历」按钮不可用（对方可能尚未回复或权限受限），暂不标记已发", "warn");
           return false;
         }
 
-        let positionName = Core.getPositionName();
-        if (!positionName) {
-          Core.log("未找到岗位名称元素");
-        }
+        const positionName = positionNameHint || Core.getPositionName() || "";
+
+        // 记录发送前的我方消息/简历卡片快照，用于点击后校验是否真实落地（修复 P1-4）
+        const beforeSnap = this.collectConversationSnapshot();
+        const beforeMyCount = beforeSnap.myselfMessages.length;
+        const beforeHasCard = beforeSnap.hasMyselfResumeCard;
+
+        const verifyResumeLanded = async (dialogEl = null) => {
+          const checkStart = Date.now();
+          while (Date.now() - checkStart < 1500) {
+            await Core.delay(180);
+            if (Core.detectRiskOrLimitModal().hit) {
+              return false;
+            }
+            const curSnap = this.collectConversationSnapshot();
+            if (
+              curSnap.hasMyselfResumeCard && !beforeHasCard ||
+              curSnap.myselfMessages.length > beforeMyCount ||
+              ChatIntentAnalyzer.detectAlreadySentResume(curSnap)
+            ) {
+              return true;
+            }
+            if (dialogEl && !Core._isElementVisible(dialogEl) && Date.now() - checkStart >= 450) {
+              return true;
+            }
+          }
+          // 若聊天容器在当前 DOM 不可读且无风控弹窗，保底认为点击已生效
+          return !this.getChatListContainer() && !Core.detectRiskOrLimitModal().hit;
+        };
 
         await Core.simulateClick(resumeBtn);
-        await Core.smartDelay(state.settings.actionDelays.click, "click");
-        await Core.smartDelay(800, "resume_load");
+        await Core.humanDelay(Math.max(500, (state.settings.actionDelays.click || 130) * 3));
 
-        const confirmDialog = document.querySelector(
-          ".panel-resume.sentence-popover"
+        // 1. 单份附件简历直接确认弹窗
+        const confirmDialog = await Core.waitForElement(
+          ".panel-resume.sentence-popover, .panel-resume, .resume-confirm-dialog",
+          1200
         );
-        if (confirmDialog) {
-          Core.log("您只有一份附件简历");
-
-          const confirmBtn = confirmDialog.querySelector(".btn-sure-v2");
-          if (!confirmBtn) {
-            Core.log("未找到确认按钮");
-            return false;
+        if (confirmDialog && !confirmDialog.querySelector("ul.resume-list")) {
+          const confirmBtn = confirmDialog.querySelector(
+            ".btn-sure-v2, .btn-confirm, button[class*='sure']"
+          );
+          if (confirmBtn) {
+            Core.log("检测到单份附件简历确认框，点击确认发送");
+            await Core.simulateClick(confirmBtn);
+            return await verifyResumeLanded(confirmDialog);
           }
-
-          await Core.simulateClick(confirmBtn);
-          return true;
         }
 
-        const resumeList = await Core.waitForElement("ul.resume-list");
+        // 2. 多份附件简历列表弹窗
+        const resumeList = await Core.waitForElement(
+          "ul.resume-list, .resume-list",
+          2500
+        );
         if (!resumeList) {
-          Core.log("未找到简历列表");
+          Core.log("未找到附件简历列表弹窗", "warn");
           return false;
         }
 
         const resumeItems = Array.from(
-          resumeList.querySelectorAll("li.list-item")
+          resumeList.querySelectorAll("li.list-item, li")
         );
         if (resumeItems.length === 0) {
-          Core.log("未找到简历列表项");
+          Core.log("附件简历列表为空", "warn");
           return false;
         }
 
@@ -1858,66 +3755,70 @@
 
         if (!selectedResumeItem) {
           selectedResumeItem = resumeItems[0];
-          const resumeName = selectedResumeItem
-            .querySelector(".resume-name")
-            .textContent.trim();
-          Core.log('使用第一个简历: "' + resumeName + '"');
+          const resumeName = (
+            selectedResumeItem.querySelector(".resume-name")?.textContent ||
+            selectedResumeItem.textContent ||
+            "默认简历"
+          ).trim();
+          Core.log(`未匹配到特定关键词，使用第一份附件简历: "${resumeName}"`);
         }
 
         await Core.simulateClick(selectedResumeItem);
-        await Core.smartDelay(state.settings.actionDelays.click, "click");
-        await Core.smartDelay(500, "selection");
+        await Core.humanDelay(450);
 
         const sendBtn = await Core.waitForElement(
-          "button.btn-v2.btn-sure-v2.btn-confirm"
+          "button.btn-v2.btn-sure-v2.btn-confirm, .panel-resume .btn-sure-v2, .dialog-wrap .btn-sure-v2",
+          2500
         );
         if (!sendBtn) {
-          Core.log("未找到发送按钮");
+          Core.log("未找到附件简历确认发送按钮", "warn");
           return false;
         }
 
-        if (sendBtn.disabled) {
-          Core.log("发送按钮不可用，可能简历未正确选择");
+        if (sendBtn.disabled || sendBtn.classList.contains("disabled")) {
+          Core.log("附件简历发送按钮不可用，可能简历未正确选中", "warn");
           return false;
         }
 
         await Core.simulateClick(sendBtn);
-        return true;
+        return await verifyResumeLanded(resumeList.closest(".panel-resume, .dialog-wrap") || resumeList);
       } catch (error) {
-        Core.log(`发送简历出错: ${error.message}`);
+        Core.log(`发送简历出错: ${error.message}`, "error");
         return false;
       }
     }
 
-    static selectImageResume(positionName) {
+    static selectImageResume(positionName = "") {
       try {
-        const positionNameLower = positionName.toLowerCase();
+        const list = Array.isArray(state.settings.imageResumes)
+          ? state.settings.imageResumes
+          : [];
+        if (list.length === 0) return null;
+        if (list.length === 1) return list[0];
 
-        if (state.settings.imageResumes.length === 1) {
-          return state.settings.imageResumes[0];
-        }
+        const positionNameLower = String(positionName || "").toLowerCase();
+        if (!positionNameLower) return list[0];
 
         const twoCharKeywords = Core.extractTwoCharKeywords(positionNameLower);
 
         for (const keyword of twoCharKeywords) {
-          for (const resume of state.settings.imageResumes) {
-            const resumeNameLower = resume.path.toLowerCase();
-
+          for (const resume of list) {
+            const resumeNameLower = String(resume?.path || "").toLowerCase();
             if (resumeNameLower.includes(keyword)) {
-              Core.log(`智能匹配: "${resume.path}" 依据: "${keyword}"`);
+              Core.log(`智能匹配图片简历: "${resume.path}"（依据: "${keyword}"）`);
               return resume;
             }
           }
         }
 
-        return state.settings.imageResumes[0];
+        return list[0];
       } catch (error) {
         Core.log(`选择图片简历出错: ${error.message}`);
-        return state.settings.imageResumes[0] || null;
+        return (state.settings.imageResumes && state.settings.imageResumes[0]) || null;
       }
     }
 
-    static async sendImageResume() {
+    static async sendImageResume(positionNameHint = "") {
       try {
         if (
           !state.settings.useAutoSendImageResume ||
@@ -1927,37 +3828,47 @@
           return false;
         }
 
-        let positionName = Core.getPositionName();
-        if (!positionName) {
-          Core.log("未找到岗位名称元素");
-        }
-
+        const positionName = positionNameHint || Core.getPositionName() || "";
         const selectedResume = this.selectImageResume(positionName);
 
         if (!selectedResume || !selectedResume.data) {
-          Core.log("没有可发送的图片简历数据");
+          Core.log("没有可发送的图片简历数据", "warn");
           return false;
         }
 
         const imageSendBtn = await Core.waitForElement(
-          '.toolbar-btn-content.icon.btn-sendimg input[type="file"]'
+          '.toolbar-btn-content.icon.btn-sendimg input[type="file"], .btn-sendimg input[type="file"]',
+          3000
         );
         if (!imageSendBtn) {
-          Core.log("未找到图片发送按钮");
+          Core.log("未找到图片发送按钮", "warn");
           return false;
         }
 
-        const byteCharacters = atob(selectedResume.data.split(",")[1]);
+        const dataParts = String(selectedResume.data).split(",");
+        if (dataParts.length < 2) {
+          Core.log("图片简历数据格式异常", "warn");
+          return false;
+        }
+
+        const mimeMatch = dataParts[0].match(/data:([^;]+);/);
+        const mimeType =
+          (mimeMatch && mimeMatch[1]) ||
+          (String(selectedResume.path || "").toLowerCase().endsWith(".png")
+            ? "image/png"
+            : "image/jpeg");
+
+        const byteCharacters = atob(dataParts[1]);
         const byteNumbers = new Array(byteCharacters.length);
         for (let i = 0; i < byteCharacters.length; i++) {
           byteNumbers[i] = byteCharacters.charCodeAt(i);
         }
         const byteArray = new Uint8Array(byteNumbers);
-        const blob = new Blob([byteArray], { type: "image/jpeg" });
+        const blob = new Blob([byteArray], { type: mimeType });
 
-        const file = new File([blob], selectedResume.path, {
-          type: "image/jpeg",
-          lastModified: new Date().getTime(),
+        const file = new File([blob], selectedResume.path || "resume.jpg", {
+          type: mimeType,
+          lastModified: Date.now(),
         });
 
         const dataTransfer = new DataTransfer();
@@ -1967,9 +3878,10 @@
 
         const event = new Event("change", { bubbles: true });
         imageSendBtn.dispatchEvent(event);
+        await Core.humanDelay(500);
         return true;
       } catch (error) {
-        Core.log(`发送图片出错: ${error.message}`);
+        Core.log(`发送图片简历出错: ${error.message}`, "error");
         return false;
       }
     }
@@ -2316,20 +4228,19 @@
     setupJobCardClickListener() {
       if (this._cardClickBound) return;
       this._cardClickBound = true;
-      if (this.currentPageType === this.PAGE_TYPES.JOB_LIST) {
-        document.addEventListener("click", (e) => {
-          const jobCard = e.target.closest("li.job-card-box");
-          if (
-            jobCard &&
-            !state.isRunning &&
-            state.ui.activePanelTab === "comments"
-          ) {
-            setTimeout(() => {
-              Core.loadAndDisplayComments();
-            }, 450);
-          }
-        });
-      }
+      document.addEventListener("click", (e) => {
+        if (this.currentPageType !== this.PAGE_TYPES.JOB_LIST) return;
+        const jobCard = e.target.closest("li.job-card-box");
+        if (
+          jobCard &&
+          !state.isRunning &&
+          state.ui.activePanelTab === "comments"
+        ) {
+          setTimeout(() => {
+            Core.loadAndDisplayComments();
+          }, 450);
+        }
+      });
     },
 
     createControlPanel() {
@@ -2453,6 +4364,14 @@
         () => showDeliveredRecordsDialog(),
         "已投递记录"
       );
+      const chatSessionsBtn =
+        this.currentPageType === this.PAGE_TYPES.CHAT
+          ? this._createIconButton(
+              "🏷",
+              () => showChatSessionsDialog(),
+              "聊天会话标记管理（已发介绍/已发简历/已拒绝）"
+            )
+          : null;
       const settingsBtn = this._createIconButton(
         "⚙",
         () => showSettingsDialog(),
@@ -2464,7 +4383,11 @@
         "最小化面板"
       );
 
-      buttonContainer.append(deliveredBtn, settingsBtn, closeBtn);
+      if (chatSessionsBtn) {
+        buttonContainer.append(chatSessionsBtn, deliveredBtn, settingsBtn, closeBtn);
+      } else {
+        buttonContainer.append(deliveredBtn, settingsBtn, closeBtn);
+      }
       header.append(title, buttonContainer);
       return header;
     },
@@ -2557,17 +4480,29 @@
         const textEl = elements.statusBar.querySelector(".bh-status-text");
         const rightEl = elements.statusBar.querySelector(".bh-status-right");
         if (dot) dot.classList.toggle("running", Boolean(state.isRunning));
-        if (textEl) {
-          textEl.textContent = state.isRunning ? "运行中" : "待命";
-        }
-        if (rightEl) {
-          const limit = state.settings.dailyApplyLimit;
-          const limitStr = limit > 0 ? String(limit) : "不限";
-          const sessionStr =
-            state.stats.sessionTotalMatched > 0
-              ? ` · 本轮 ${state.currentIndex}/${state.stats.sessionTotalMatched}`
-              : "";
-          rightEl.textContent = `今日已投 ${state.stats.dailyApplyCount}/${limitStr}${sessionStr}`;
+        if (this.currentPageType === this.PAGE_TYPES.CHAT) {
+          if (textEl) {
+            textEl.textContent = state.isRunning
+              ? state.chatStats.currentAction || "运行中"
+              : "待命";
+          }
+          if (rightEl) {
+            const summary = ChatSessionManager.getSummaryCounts();
+            rightEl.textContent = `已发模板 ${summary.introSent} · 简历 ${summary.resumeSent} · 已拒 ${summary.rejected}`;
+          }
+        } else {
+          if (textEl) {
+            textEl.textContent = state.isRunning ? "运行中" : "待命";
+          }
+          if (rightEl) {
+            const limit = state.settings.dailyApplyLimit;
+            const limitStr = limit > 0 ? String(limit) : "不限";
+            const sessionStr =
+              state.stats.sessionTotalMatched > 0
+                ? ` · 本轮 ${state.currentIndex}/${state.stats.sessionTotalMatched}`
+                : "";
+            rightEl.textContent = `今日已投 ${state.stats.dailyApplyCount}/${limitStr}${sessionStr}`;
+          }
         }
       }
       if (elements.miniIcon) {
@@ -2628,7 +4563,15 @@
 
       const titleHead = document.createElement("div");
       titleHead.className = "bh-section-head";
-      titleHead.innerHTML = `<span class="bh-section-title">聊天筛选与模式</span>`;
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "bh-section-title";
+      titleSpan.textContent = "智能跟进与防重发策略";
+      const manageMarksBtn = document.createElement("button");
+      manageMarksBtn.type = "button";
+      manageMarksBtn.className = "bh-mini-link";
+      manageMarksBtn.textContent = "查看会话标记";
+      manageMarksBtn.addEventListener("click", () => showChatSessionsDialog());
+      titleHead.append(titleSpan, manageMarksBtn);
 
       const row1 = document.createElement("div");
       row1.className = "bh-row";
@@ -2653,34 +4596,127 @@
       const row2 = document.createElement("div");
       row2.className = "bh-row";
       const modeLabel = document.createElement("span");
-      modeLabel.textContent = "沟通模式";
+      modeLabel.textContent = "跟进模式";
       modeLabel.style.cssText = "font-size: 12px; color: #475569; white-space: nowrap;";
 
       const modeSelect = document.createElement("select");
       modeSelect.id = "communication-mode-selector";
       modeSelect.className = "bh-select";
       modeSelect.innerHTML = `
-        <option value="new-only">仅新消息</option>
-        <option value="auto">自动轮询</option>
+        <option value="new-only">仅新消息（我先打招呼→补模板/跟回复）</option>
+        <option value="auto">自动轮询（顺序巡检列表补模板/发简历）</option>
       `;
       row2.append(modeLabel, modeSelect);
+
+      const row3 = document.createElement("div");
+      row3.className = "bh-row";
+      const speedLabel = document.createElement("span");
+      speedLabel.textContent = "发送节奏";
+      speedLabel.style.cssText = "font-size: 12px; color: #475569; white-space: nowrap;";
+
+      const speedSelect = document.createElement("select");
+      speedSelect.id = "chat-speed-mode-selector";
+      speedSelect.className = "bh-select";
+      speedSelect.innerHTML = `
+        <option value="balanced">均衡（推荐 · 快速且稳健）</option>
+        <option value="fast">极速（最小等待 · 适合批量跟进）</option>
+        <option value="safe">防风控（较慢 · 高频海投护号）</option>
+      `;
+      speedSelect.value = state.settings.chatSpeedMode || "balanced";
+      row3.append(speedLabel, speedSelect);
+
+      const checksRow = document.createElement("div");
+      checksRow.className = "bh-check-row";
+      checksRow.style.marginTop = "6px";
+
+      const makeCheck = (id, labelText, titleText, initialVal, onToggle) => {
+        const lbl = document.createElement("label");
+        lbl.className = "bh-check-label";
+        lbl.title = titleText;
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.id = id;
+        cb.checked = Boolean(initialVal);
+        cb.addEventListener("change", () => {
+          onToggle(Boolean(cb.checked));
+          saveSettings();
+        });
+        lbl.append(cb, document.createTextNode(labelText));
+        return { lbl, cb };
+      };
+
+      const userInitCheck = makeCheck(
+        "chat-only-user-initiated",
+        "仅我先打招呼",
+        "仅对我主动发第1条消息的会话补发模板，跳过HR主动搭讪",
+        state.settings.onlyFollowUpUserInitiated,
+        (v) => {
+          state.settings.onlyFollowUpUserInitiated = v;
+        }
+      );
+      const introOnceCheck = makeCheck(
+        "chat-auto-send-intro",
+        "模板仅发1次",
+        "自动发出配置的多段自我介绍，每个会话仅发一次并永久打标",
+        state.settings.autoSendIntro,
+        (v) => {
+          state.settings.autoSendIntro = v;
+        }
+      );
+      const resumeOnReqCheck = makeCheck(
+        "chat-auto-resume-on-request",
+        "要简历自动发",
+        "对方文字索要简历或发送求简历卡片时，自动发简历并标记不重发",
+        state.settings.autoSendResumeOnRequest,
+        (v) => {
+          state.settings.autoSendResumeOnRequest = v;
+        }
+      );
+      const skipRejectCheck = makeCheck(
+        "chat-auto-skip-rejected",
+        "拒绝自动静默",
+        "识别到对方不合适/已招满/拒绝或系统关闭提示后，永久静默不发新消息",
+        state.settings.autoSkipRejected,
+        (v) => {
+          state.settings.autoSkipRejected = v;
+        }
+      );
+
+      checksRow.append(
+        userInitCheck.lbl,
+        introOnceCheck.lbl,
+        resumeOnReqCheck.lbl,
+        skipRejectCheck.lbl
+      );
 
       elements.communicationIncludeInput = includeInput;
       elements.communicationModeSelector = modeSelect;
       elements.communicationMatchModeSelector = matchSelect;
+      elements.chatSpeedModeSelector = speedSelect;
+      elements.chatOnlyUserInitiatedCb = userInitCheck.cb;
+      elements.chatAutoSendIntroCb = introOnceCheck.cb;
+      elements.chatAutoResumeOnReqCb = resumeOnReqCheck.cb;
+      elements.chatAutoSkipRejectedCb = skipRejectCheck.cb;
 
       modeSelect.addEventListener("change", (e) => {
-        settings.communicationMode = e.target.value;
+        state.settings.communicationMode = e.target.value;
+        saveSettings();
+      });
+
+      speedSelect.addEventListener("change", (e) => {
+        state.settings.chatSpeedMode = CONFIG.CHAT.SPEED_PROFILES[e.target.value]
+          ? e.target.value
+          : "balanced";
         saveSettings();
       });
 
       includeInput.addEventListener("input", (e) => {
-        settings.communicationIncludeKeywords = e.target.value;
+        state.settings.communicationIncludeKeywords = e.target.value;
         saveSettings();
       });
 
       matchSelect.addEventListener("change", (e) => {
-        settings.communicationKeywordMatchMode = normalizeKeywordMatchMode(
+        state.settings.communicationKeywordMatchMode = normalizeKeywordMatchMode(
           e.target.value
         );
         saveSettings();
@@ -2693,7 +4729,7 @@
       );
       elements.controlBtn.style.marginTop = "10px";
 
-      container.append(titleHead, row1, row2, elements.controlBtn);
+      container.append(titleHead, row1, row2, row3, checksRow, elements.controlBtn);
       return container;
     },
 
@@ -3158,6 +5194,28 @@
           settings.communicationKeywordMatchMode
         );
       }
+      if (elements.chatSpeedModeSelector) {
+        elements.chatSpeedModeSelector.value =
+          state.settings.chatSpeedMode || "balanced";
+      }
+      if (elements.chatOnlyUserInitiatedCb) {
+        elements.chatOnlyUserInitiatedCb.checked = Boolean(
+          settings.onlyFollowUpUserInitiated
+        );
+      }
+      if (elements.chatAutoSendIntroCb) {
+        elements.chatAutoSendIntroCb.checked = Boolean(settings.autoSendIntro);
+      }
+      if (elements.chatAutoResumeOnReqCb) {
+        elements.chatAutoResumeOnReqCb.checked = Boolean(
+          settings.autoSendResumeOnRequest
+        );
+      }
+      if (elements.chatAutoSkipRejectedCb) {
+        elements.chatAutoSkipRejectedCb.checked = Boolean(
+          settings.autoSkipRejected
+        );
+      }
       this.updateStatusBar();
     },
 
@@ -3550,6 +5608,34 @@
     localStorage.setItem(
       "randomDelayEnabled",
       Boolean(settings.randomDelayEnabled).toString()
+    );
+    localStorage.setItem(
+      "autoSendIntro",
+      Boolean(settings.autoSendIntro).toString()
+    );
+    localStorage.setItem(
+      "onlyFollowUpUserInitiated",
+      Boolean(settings.onlyFollowUpUserInitiated).toString()
+    );
+    localStorage.setItem(
+      "autoSendResumeOnRequest",
+      Boolean(settings.autoSendResumeOnRequest).toString()
+    );
+    localStorage.setItem(
+      "autoSkipRejected",
+      Boolean(settings.autoSkipRejected).toString()
+    );
+    localStorage.setItem(
+      "autoAgreeExchangeContact",
+      Boolean(settings.autoAgreeExchangeContact).toString()
+    );
+    localStorage.setItem(
+      "chatSpeedMode",
+      settings.chatSpeedMode || "balanced"
+    );
+    localStorage.setItem(
+      "chatPollMaxDepth",
+      String(Math.max(5, parseInt(settings.chatPollMaxDepth, 10) || 60))
     );
     if (typeof UI !== "undefined" && typeof UI.updateStatusBar === "function") {
       UI.updateStatusBar();
@@ -4396,19 +6482,8 @@
               state.settings.imageResumes.length === 0)
           ) {
             showNotification("请先选择图片文件", "error");
-
-            const slider = document.querySelector(
-              "#toggle-auto-send-image-resume .toggle-slider"
-            );
-            const container = document.querySelector(
-              "#toggle-auto-send-image-resume .toggle-switch"
-            );
-
-            container.style.backgroundColor = "#e5e7eb";
-            slider.style.transform = "translateX(0)";
-            document.querySelector(
-              "#toggle-auto-send-image-resume input"
-            ).checked = false;
+            settings.useAutoSendImageResume = false;
+            return false;
           }
           settings.useAutoSendImageResume = checked;
           return true;
@@ -4420,7 +6495,7 @@
     const hiddenFileInput = document.createElement("input");
     hiddenFileInput.id = "image-resume-input";
     hiddenFileInput.type = "file";
-    hiddenFileInput.accept = ".jpg,.jpeg";
+    hiddenFileInput.accept = ".jpg,.jpeg,.png";
     hiddenFileInput.style.display = "none";
 
     const uploadedResumesContainer = document.createElement("div");
@@ -4467,19 +6542,16 @@
         `;
 
       deleteBtn.addEventListener("click", () => {
-        state.settings.imageResumes.splice(index, 1);
+        const realIdx = state.settings.imageResumes.indexOf(resume);
+        if (realIdx >= 0) {
+          state.settings.imageResumes.splice(realIdx, 1);
+        }
 
         resumeItem.remove();
 
         if (state.settings.imageResumes.length === 0) {
           state.settings.useAutoSendImageResume = false;
-          const toggleInput = document.querySelector(
-            "#toggle-auto-send-image-resume input"
-          );
-          if (toggleInput) {
-            toggleInput.checked = false;
-            toggleInput.dispatchEvent(new Event("change"));
-          }
+          _syncToggleVisual("toggle-auto-send-image-resume", false);
         }
 
         if (
@@ -4520,11 +6592,15 @@
         const file = e.target.files[0];
 
         const fileName = file.name.toLowerCase();
-        if (!fileName.endsWith('.jpg') && !fileName.endsWith('.jpeg')) {
+        if (
+          !fileName.endsWith(".jpg") &&
+          !fileName.endsWith(".jpeg") &&
+          !fileName.endsWith(".png")
+        ) {
           if (typeof showNotification !== "undefined") {
-            showNotification("仅支持JPG格式的图片文件", "error");
+            showNotification("仅支持 JPG / PNG 格式的图片文件", "error");
           } else {
-            alert("仅支持JPG格式的图片文件");
+            alert("仅支持 JPG / PNG 格式的图片文件");
           }
           hiddenFileInput.value = "";
           return;
@@ -4539,6 +6615,7 @@
           } else {
             alert("该文件名已存在");
           }
+          hiddenFileInput.value = "";
           return;
         }
 
@@ -4557,15 +6634,10 @@
 
           if (!state.settings.useAutoSendImageResume) {
             state.settings.useAutoSendImageResume = true;
-            const toggleInput = document.querySelector(
-              "#toggle-auto-send-image-resume input"
-            );
-            if (toggleInput) {
-              toggleInput.checked = true;
-              toggleInput.dispatchEvent(new Event("change"));
-            }
+            _syncToggleVisual("toggle-auto-send-image-resume", true);
           }
 
+          hiddenFileInput.value = "";
           if (
             typeof StatePersistence !== "undefined" &&
             StatePersistence.saveState
@@ -5036,6 +7108,182 @@
     setTimeout(() => refreshDeliveredRecordsView(), 10);
   }
 
+  /**
+   * 聊天会话状态标记管理弹窗：透明查看「已发模板(仅1次) / 已发简历 / 已拒绝静默 / HR主动搭讪」并支持单条重置或一键清空
+   */
+  function renderChatSessionsList(listContainer, countEl, keyword = "") {
+    if (!listContainer) return;
+    const sessions = ChatSessionManager.search(keyword);
+    const summary = ChatSessionManager.getSummaryCounts();
+    if (countEl) {
+      countEl.textContent = `共 ${summary.total} 条（已发模板 ${summary.introSent} · 已发简历 ${summary.resumeSent} · 已拒绝 ${summary.rejected} · HR主动 ${summary.hrInitiated}）`;
+    }
+
+    listContainer.innerHTML = "";
+    if (!sessions.length) {
+      const empty = document.createElement("div");
+      empty.style.cssText =
+        "text-align:center;color:#94a3b8;padding:36px 10px;font-size:13px;";
+      empty.textContent = keyword ? "没有匹配的会话记录" : "暂无聊天跟进标记记录";
+      listContainer.appendChild(empty);
+      return;
+    }
+
+    const makeBadge = (text, bg, color) => {
+      const span = document.createElement("span");
+      span.textContent = text;
+      span.style.cssText = `
+        display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;
+        background:${bg};color:${color};margin-right:4px;margin-top:3px;
+      `;
+      return span;
+    };
+
+    for (const s of sessions) {
+      const row = document.createElement("div");
+      row.style.cssText = `
+        display:flex;align-items:flex-start;justify-content:space-between;gap:10px;
+        padding:9px 11px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:7px;background:#ffffff;
+      `;
+
+      const left = document.createElement("div");
+      left.style.cssText = "flex:1;min-width:0;";
+
+      const title = document.createElement("div");
+      title.style.cssText =
+        "font-size:13px;font-weight:600;color:#0f172a;word-break:break-word;";
+      title.textContent =
+        `${s.hrName || "未知HR"}` +
+        (s.company ? ` · ${s.company}` : "") +
+        (s.jobTitle ? `（${s.jobTitle}）` : "");
+
+      const badges = document.createElement("div");
+      badges.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;";
+      if (s.rejected) {
+        badges.appendChild(
+          makeBadge(`已拒绝静默: ${s.rejectReason || "不合适"}`, "#fee2e2", "#dc2626")
+        );
+      }
+      if (s.introSent) {
+        badges.appendChild(makeBadge("模板已发(1次)", "#dcfce7", "#15803d"));
+      }
+      if (s.resumeSent) {
+        badges.appendChild(makeBadge("已发附件简历", "#dbeafe", "#1d4ed8"));
+      }
+      if (s.imageResumeSent) {
+        badges.appendChild(makeBadge("已发图片简历", "#e0e7ff", "#4338ca"));
+      }
+      if (s.initiator === "hr" && !s.introSent) {
+        badges.appendChild(makeBadge("HR主动搭讪(已跳过)", "#fef3c7", "#b45309"));
+      }
+      if (!s.rejected && !s.introSent && !s.resumeSent && s.initiator !== "hr") {
+        badges.appendChild(makeBadge("待跟进", "#f1f5f9", "#475569"));
+      }
+
+      const meta = document.createElement("div");
+      meta.style.cssText = "font-size:11px;color:#94a3b8;margin-top:4px;";
+      meta.textContent = `最近更新：${_formatDeliveredTime(s.updatedAt)}`;
+
+      left.append(title, badges, meta);
+
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.textContent = "重置标记";
+      resetBtn.style.cssText = `
+        padding:4px 9px;border-radius:6px;border:1px solid #cbd5e1;background:#f8fafc;
+        color:#475569;font-size:11.5px;cursor:pointer;white-space:nowrap;flex-shrink:0;
+      `;
+      resetBtn.addEventListener("click", () => {
+        ChatSessionManager.resetSession(s.key);
+        renderChatSessionsList(listContainer, countEl, keyword);
+        UI.updateStatusBar();
+        showNotification(`已重置 ${s.hrName || "该会话"} 的跟进标记`, "info");
+      });
+
+      row.append(left, resetBtn);
+      listContainer.appendChild(row);
+    }
+  }
+
+  function showChatSessionsDialog() {
+    let dialog = document.getElementById("boss-chat-sessions-dialog");
+    if (!dialog) {
+      dialog = document.createElement("div");
+      dialog.id = "boss-chat-sessions-dialog";
+      dialog.style.cssText = `
+        position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
+        width:clamp(320px,92vw,600px);height:78vh;background:#ffffff;border-radius:12px;
+        box-shadow:0 12px 32px rgba(15,23,42,0.18);z-index:999999;display:none;
+        flex-direction:column;font-family:-apple-system,'Segoe UI',sans-serif;overflow:hidden;
+      `;
+
+      const header = createDialogHeader(
+        "聊天会话标记管理",
+        "boss-chat-sessions-dialog"
+      );
+
+      const toolbar = document.createElement("div");
+      toolbar.style.cssText =
+        "padding:12px 16px;border-bottom:1px solid #e2e8f0;background:#f8fafc;display:flex;flex-direction:column;gap:8px;";
+
+      const searchRow = document.createElement("div");
+      searchRow.style.cssText = "display:flex;gap:8px;align-items:center;";
+
+      const searchInput = document.createElement("input");
+      searchInput.id = "chat-sessions-search";
+      searchInput.type = "text";
+      searchInput.placeholder = "搜索 HR / 公司 / 岗位 / 拒绝原因...";
+      searchInput.style.cssText =
+        "flex:1;padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;";
+
+      const clearAllBtn = document.createElement("button");
+      clearAllBtn.type = "button";
+      clearAllBtn.textContent = "清空全部标记";
+      clearAllBtn.style.cssText =
+        "padding:7px 12px;border-radius:8px;border:1px solid #fca5a5;background:#fef2f2;color:#dc2626;font-size:12px;cursor:pointer;white-space:nowrap;";
+
+      searchRow.append(searchInput, clearAllBtn);
+
+      const countEl = document.createElement("div");
+      countEl.id = "chat-sessions-count";
+      countEl.style.cssText = "font-size:12px;color:#475569;";
+
+      toolbar.append(searchRow, countEl);
+
+      const listContainer = document.createElement("div");
+      listContainer.id = "chat-sessions-list";
+      listContainer.style.cssText =
+        "flex:1;overflow-y:auto;padding:12px 16px;background:#f9fafb;";
+
+      searchInput.addEventListener("input", () => {
+        renderChatSessionsList(listContainer, countEl, searchInput.value);
+      });
+
+      clearAllBtn.addEventListener("click", () => {
+        if (!window.confirm("确定清空全部聊天防重发/已拒绝标记吗？清空后历史会话可能会重新检查。")) {
+          return;
+        }
+        ChatSessionManager.clearAll();
+        renderChatSessionsList(listContainer, countEl, "");
+        searchInput.value = "";
+        UI.updateStatusBar();
+        showNotification("已清空全部聊天标记", "warning");
+      });
+
+      dialog.append(header, toolbar, listContainer);
+      dialog.addEventListener("click", (e) => {
+        if (e.target === dialog) dialog.style.display = "none";
+      });
+      document.body.appendChild(dialog);
+    }
+
+    dialog.style.display = "flex";
+    const listEl = document.getElementById("chat-sessions-list");
+    const countEl = document.getElementById("chat-sessions-count");
+    const searchEl = document.getElementById("chat-sessions-search");
+    renderChatSessionsList(listEl, countEl, searchEl ? searchEl.value : "");
+  }
+
   function toggleStatusOption(value) {
     if (value === "不限") {
       settings.recruiterActivityStatus =
@@ -5166,6 +7414,9 @@
         settings.imageResumes &&
         settings.imageResumes.length > 0
     );
+
+    // 渲染已保存的自我介绍列表（修复之前打开设置弹窗空白不回显的缺陷）
+    loadGreetings();
 
     if (typeof UI !== "undefined" && typeof UI.syncStateToMainUI === "function") {
       UI.syncStateToMainUI();
@@ -5618,28 +7869,58 @@
       this.log(message, type === "error" ? "error" : "warn");
       UI.notify(message, type);
       if (state.isRunning) {
-        toggleProcess();
+        if (
+          UI.currentPageType === UI.PAGE_TYPES.CHAT ||
+          location.pathname.includes("/chat")
+        ) {
+          toggleChatProcess();
+        } else {
+          toggleProcess();
+        }
       }
+    },
+
+    async cancellableDelay(ms, token, options = {}) {
+      const total = Math.max(0, Number(ms) || 0);
+      if (total <= 0) return state.isRunning && this.runToken === token;
+      const step = 150;
+      const end = Date.now() + total;
+      while (Date.now() < end) {
+        if (!state.isRunning || this.runToken !== token) return false;
+        if (options.wakeOnUnread && this.hasAnyUnreadChatItem()) {
+          return true;
+        }
+        await this.delay(Math.min(step, Math.max(10, end - Date.now())));
+      }
+      return state.isRunning && this.runToken === token;
     },
 
     async startProcessing() {
       const token = ++this.runToken;
-      if (this.isLoopActive) return;
       this.isLoopActive = true;
 
       try {
         if (location.pathname.includes("/jobs")) {
           await this.autoScrollJobList(token);
+        } else if (location.pathname.includes("/chat")) {
+          this.resetChatEngineState();
         }
 
         while (state.isRunning && this.runToken === token) {
           if (location.pathname.includes("/jobs")) {
             await this.processJobList(token);
+            if (!state.isRunning || this.runToken !== token) break;
+            await this.cancellableDelay(
+              settings.randomDelayEnabled
+                ? Math.round(CONFIG.BASIC_INTERVAL * (0.75 + Math.random() * 0.6))
+                : CONFIG.BASIC_INTERVAL,
+              token
+            );
           } else if (location.pathname.includes("/chat")) {
-            await this.handleChatPage();
+            await this.handleChatPage(token);
+          } else {
+            break;
           }
-          if (!state.isRunning || this.runToken !== token) break;
-          await this.humanDelay(CONFIG.BASIC_INTERVAL);
         }
       } finally {
         if (this.runToken === token) {
@@ -5972,18 +8253,33 @@
         `正在沟通 [${state.currentIndex}/${state.jobList.length}]：${detailTitle} · ${detailSalary || "薪资未知"} @ ${detailCompany || "未知公司"}（${activeTime}）`
       );
 
-      // 暂存当前职位上下文（含JD），供聊天页微调打招呼语和补全投递记录使用
+      // 暂存当前职位上下文队列（最多 20 条，支持连投多岗位不覆盖/不串 JD）
       try {
-        localStorage.setItem(
-          CONFIG.STORAGE_KEYS.PENDING_JOB_CONTEXT,
-          JSON.stringify({
-            title: detailTitle,
-            company: detailCompany,
-            salary: detailSalary,
-            jd: Core.getJobDescription(),
-            ts: Date.now(),
-          })
+        const storageKey = CONFIG.STORAGE_KEYS.PENDING_JOB_CONTEXT;
+        let queue = [];
+        try {
+          const parsed = JSON.parse(localStorage.getItem(storageKey) || "[]");
+          if (Array.isArray(parsed)) queue = parsed;
+          else if (parsed && typeof parsed === "object" && parsed.jd) queue = [parsed];
+        } catch (_) {}
+        const now = Date.now();
+        queue = queue.filter(
+          (item) =>
+            item &&
+            item.jd &&
+            now - (item.ts || 0) <= CONFIG.PENDING_JOB_CONTEXT_TTL_MS
         );
+        queue.push({
+          title: detailTitle,
+          company: detailCompany,
+          salary: detailSalary,
+          jd: Core.getJobDescription(),
+          ts: now,
+        });
+        if (queue.length > 20) {
+          queue = queue.slice(-20);
+        }
+        localStorage.setItem(storageKey, JSON.stringify(queue));
       } catch (e) {
         this.log(`暂存职位上下文出错（不影响主流程）: ${e.message}`);
       }
@@ -6225,139 +8521,1068 @@
       return false;
     },
 
-    async handleChatPage() {
-      const latestChatLi = await this.waitForElement(this.getLatestChatLi);
-      if (!latestChatLi) return;
+    _seenListPreviews: new Map(),
+    _messageDebounceTimer: null,
+    _reprocessTimer: null,
+    _pendingReprocess: false,
+    _initialActiveChecked: false,
+    _conversationLockChain: Promise.resolve(),
+    _conversationBusy: false,
 
-      const nameEl = latestChatLi.querySelector(".name-text");
-      const companyEl = latestChatLi.querySelector(
-        ".name-box span:nth-child(2)"
+    getChatSpeedProfile() {
+      const mode = state.settings.chatSpeedMode || "balanced";
+      return (
+        CONFIG.CHAT.SPEED_PROFILES[mode] ||
+        CONFIG.CHAT.SPEED_PROFILES.balanced
       );
-      const name = (nameEl?.textContent || "未知").trim();
-      const company = (companyEl?.textContent || "").trim();
-      const hrKey = `${name}-${company}`.toLowerCase();
+    },
 
-      // 如果当前正在监控同一个 HR，且 observer 正常，则跳过繁重逻辑
-      if (this.currentMonitoredHR === hrKey && this.messageObserver) {
+    /**
+     * 全局会话串行互斥锁（彻底根治 P0-1：主循环与 MutationObserver 并发重发）
+     */
+    withConversationLock(fn) {
+      const next = this._conversationLockChain
+        .catch(() => {})
+        .then(async () => {
+          this._conversationBusy = true;
+          try {
+            return await fn();
+          } finally {
+            this._conversationBusy = false;
+          }
+        });
+      this._conversationLockChain = next;
+      return next;
+    },
+
+    resetChatEngineState() {
+      this._seenListPreviews = new Map();
+      this._pendingReprocess = false;
+      this._initialActiveChecked = false;
+      this.currentMonitoredHR = null;
+      this._observedContainer = null;
+      this.resetMessageState();
+      this.clearMessageObserver();
+    },
+
+    clearMessageObserver() {
+      if (this._messageDebounceTimer) {
+        clearTimeout(this._messageDebounceTimer);
+        this._messageDebounceTimer = null;
+      }
+      if (this._reprocessTimer) {
+        clearTimeout(this._reprocessTimer);
+        this._reprocessTimer = null;
+      }
+      if (this.messageObserver) {
+        try {
+          this.messageObserver.disconnect();
+        } catch (_) {}
+        this.messageObserver = null;
+      }
+      this._observedContainer = null;
+    },
+
+    getUserListScrollContainer() {
+      const selectors = [
+        ".user-list-content",
+        ".chat-user .user-list",
+        ".friend-list-wrap",
+        '[class*="user-list-content"]',
+      ];
+      for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (el && el.isConnected) return el;
+      }
+      return null;
+    },
+
+    /**
+     * 解析左侧联系人列表所有可见会话项（兼容 BOSS 多版本 DOM）
+     */
+    getChatListItems() {
+      const rawNodes = Array.from(
+        document.querySelectorAll(
+          'ul[role="group"] li[role="listitem"], .user-list-content li[role="listitem"], .user-list-content li.friend-item, .user-list li'
+        )
+      );
+
+      const seenEls = new Set();
+      const items = [];
+
+      for (const li of rawNodes) {
+        if (!li || seenEls.has(li)) continue;
+        seenEls.add(li);
+
+        const contentWrap =
+          li.querySelector(".friend-content-warp") ||
+          li.querySelector(".friend-content") ||
+          li.querySelector(".name-box") ||
+          li.querySelector(".title-box");
+        if (!contentWrap && !li.querySelector(".name-text, .figure")) {
+          continue;
+        }
+
+        const uid = (
+          li.getAttribute("data-uid") ||
+          li.getAttribute("data-friend-id") ||
+          li.getAttribute("data-id") ||
+          li.dataset?.uid ||
+          li.dataset?.friendId ||
+          li.dataset?.id ||
+          ""
+        ).trim();
+
+        const nameEl =
+          li.querySelector(".name-text") ||
+          li.querySelector(".name-box span:first-child") ||
+          li.querySelector(".title-box .name");
+        const companyEl =
+          li.querySelector(".name-box span:nth-child(2)") ||
+          li.querySelector(".name-box .company") ||
+          li.querySelector(".company-name");
+        const jobEl =
+          li.querySelector(".position-name") ||
+          li.querySelector(".job-name") ||
+          li.querySelector(".title-box .job");
+        const previewEl =
+          li.querySelector(".last-msg-text") ||
+          li.querySelector(".msg-text") ||
+          li.querySelector(".last-msg .text") ||
+          li.querySelector(".last-msg") ||
+          li.querySelector(".gray");
+
+        const hrName = ChatIntentAnalyzer.normalizeText(nameEl?.textContent || "");
+        let company = ChatIntentAnalyzer.normalizeText(companyEl?.textContent || "");
+        if (company.includes("·")) {
+          company = company.split("·")[0].trim();
+        }
+        const jobTitle = ChatIntentAnalyzer.normalizeText(jobEl?.textContent || "");
+        const preview = ChatIntentAnalyzer.normalizeText(previewEl?.textContent || "");
+
+        if (!hrName && !company && !uid) continue;
+
+        // 解析未读红点/角标数量
+        let unreadCount = 0;
+        const badgeSelectors = [
+          ".notice-badge",
+          ".badge-count",
+          ".unread-num",
+          ".msg-badge",
+          ".figure .badge",
+          "[class*='notice-badge']",
+          "[class*='unread']",
+          "[class*='badge-count']",
+        ];
+        for (const bSel of badgeSelectors) {
+          const badge = li.querySelector(bSel);
+          if (!badge) continue;
+          const style = window.getComputedStyle(badge);
+          if (
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            Number(style.opacity) === 0
+          ) {
+            continue;
+          }
+          const bText = (badge.textContent || "").trim();
+          const numMatch = bText.match(/\d+/);
+          if (numMatch) {
+            const parsed = parseInt(numMatch[0], 10);
+            if (parsed > 0) {
+              unreadCount = parsed;
+              break;
+            }
+          } else {
+            // 纯红点无数字，确认尺寸大于 0
+            const rect = badge.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              unreadCount = 1;
+              break;
+            }
+          }
+        }
+
+        const isActive =
+          li.classList.contains("selected") ||
+          li.classList.contains("active") ||
+          li.classList.contains("cur") ||
+          li.classList.contains("current") ||
+          li.getAttribute("aria-selected") === "true" ||
+          Boolean(
+            li.querySelector(
+              ".friend-content.selected, .friend-content-warp.selected, .selected, .active, .cur, .current"
+            )
+          );
+
+        // 优先点击 .figure（BOSS 直聘桌面版最稳定触发切会话的节点，避开右侧悬浮操作区）
+        const clickTarget =
+          li.querySelector(".figure") ||
+          li.querySelector(".friend-content-warp") ||
+          li.querySelector(".friend-content") ||
+          li;
+
+        const sessionIds = ChatSessionManager.buildIdentifiers({
+          uid,
+          hrName,
+          company,
+          jobTitle,
+        });
+
+        items.push({
+          element: li,
+          clickTarget,
+          uid,
+          hrName: hrName || "未知",
+          company,
+          jobTitle,
+          preview,
+          previewSig: ChatIntentAnalyzer.normalizeText(preview),
+          unreadCount,
+          isActive,
+          key: sessionIds.primaryKey,
+          sessionIds,
+        });
+      }
+
+      return items;
+    },
+
+    hasAnyUnreadChatItem() {
+      const items = this.getChatListItems();
+      return items.some((item) => {
+        if (item.unreadCount <= 0) return false;
+        const existing = ChatSessionManager.findSession(item);
+        if (settings.autoSkipRejected && existing && existing.rejected) return false;
+        if (
+          settings.onlyFollowUpUserInitiated &&
+          existing &&
+          existing.initiator === "hr" &&
+          !existing.introSent
+        ) {
+          return false;
+        }
+        return true;
+      });
+    },
+
+    /**
+     * 仅从右侧聊天主窗口 DOM 读取头部信息（绝不回退左侧选中项，用于切换校验防止旧选中干扰）
+     */
+    getRightPaneHeaderInfo() {
+      const hrNameSelectors = [
+        ".chat-conversation .top-info .base-info .name",
+        ".chat-conversation .top-info .base-info .name-text",
+        ".chat-conversation .top-info .base-info .name-box",
+        ".chat-conversation .top-info .base-info span:first-child",
+        ".chat-conversation .base-info .name",
+        ".chat-conversation .base-info .name-text",
+        ".chat-conversation .base-info .name-box",
+        ".chat-conversation .base-info span:first-child",
+        ".chat-record .top-info .base-info .name",
+        ".chat-record .top-info .base-info span:first-child",
+        ".chat-record .base-info .name",
+        ".chat-record .base-info span:first-child",
+        ".chat-conversation .user-info .name",
+        ".chat-conversation .user-info span:first-child",
+        ".chat-conversation .boss-info .name",
+        ".chat-conversation .top-info .name",
+        ".chat-conversation .name-box .name-text",
+        ".chat-conversation .boss-name",
+        ".conversation-hd .name",
+        ".top-info .base-info span:first-child",
+        ".top-info .name",
+      ];
+      const companySelectors = [
+        ".chat-conversation .top-info .base-info .company",
+        ".chat-conversation .top-info .base-info span:nth-child(2)",
+        ".chat-conversation .base-info .company",
+        ".chat-conversation .base-info .base-title",
+        ".chat-conversation .base-info span:nth-child(2)",
+        ".chat-record .base-info .company",
+        ".chat-record .base-info span:nth-child(2)",
+        ".chat-conversation .top-info .company",
+        ".chat-conversation .name-box span:nth-child(2)",
+        ".chat-conversation .boss-info-attr",
+        ".top-info .base-info span:nth-child(2)",
+      ];
+      const jobSelectors = [
+        ".chat-conversation .position-name",
+        ".chat-position-content .position-name",
+        '[class*="position-content"] .position-name',
+        ".position-name",
+      ];
+      const salarySelectors = [
+        ".chat-conversation .salary",
+        ".chat-position-content .salary",
+        '[class*="position-content"] .salary',
+      ];
+      const rawHeaderContainerSelectors = [
+        ".chat-conversation .top-info",
+        ".chat-record .top-info",
+        ".chat-conversation .base-info",
+        ".chat-record .base-info",
+        ".chat-conversation .user-info",
+        ".chat-conversation .conversation-hd",
+        ".top-info",
+      ];
+
+      const pickFirstText = (selectors) => {
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          if (el && el.isConnected) {
+            const t = ChatIntentAnalyzer.normalizeText(el.textContent || "");
+            if (t) return t;
+          }
+        }
+        return "";
+      };
+
+      let hrName = pickFirstText(hrNameSelectors);
+      let company = pickFirstText(companySelectors);
+      if (company.includes("·")) {
+        company = company.split("·")[0].trim();
+      }
+      const jobTitle = pickFirstText(jobSelectors);
+      const salary = pickFirstText(salarySelectors);
+      const rawHeaderText = pickFirstText(rawHeaderContainerSelectors);
+
+      return { hrName, company, jobTitle, salary, rawHeaderText };
+    },
+
+    /**
+     * 读取当前激活聊天窗口头部的 HR 姓名、公司、岗位名和薪资（右侧缺失时回退左侧选中项）
+     */
+    getActiveChatHeaderInfo() {
+      const right = this.getRightPaneHeaderInfo();
+      let { hrName, company, jobTitle, salary, rawHeaderText } = right;
+
+      if (!hrName || !company) {
+        const activeItem = this.getChatListItems().find((i) => i.isActive);
+        if (activeItem) {
+          if (!hrName) hrName = activeItem.hrName;
+          if (!company) company = activeItem.company;
+        }
+      }
+
+      return { hrName, company, jobTitle, salary, rawHeaderText };
+    },
+
+    /**
+     * 安全切换到目标联系人并校验右侧聊天窗口同步完成（兼容 BOSS 多版本 DOM，杜绝发错对象）
+     */
+    async switchToChatItem(item, token) {
+      if (!item || !item.element || !item.element.isConnected) return false;
+      if (!state.isRunning || this.runToken !== token) return false;
+
+      const targetName = (item.hrName || "").toLowerCase();
+      const hasTargetName = Boolean(targetName && targetName !== "未知");
+
+      const checkRightPaneMatch = () => {
+        const right = this.getRightPaneHeaderInfo();
+        const container = HRInteractionManager.getChatListContainer();
+        if (!container) {
+          return { matched: false, conflict: false, right, container: null };
+        }
+        const rName = (right.hrName || "").toLowerCase();
+        const rRaw = (right.rawHeaderText || "").toLowerCase();
+
+        if (hasTargetName) {
+          if (
+            (rName &&
+              (rName === targetName ||
+                rName.includes(targetName) ||
+                targetName.includes(rName))) ||
+            (rRaw && rRaw.includes(targetName))
+          ) {
+            return { matched: true, conflict: false, right, container };
+          }
+          // 右侧头部明确读取到了另一个 HR 的名字且整段头部也不含目标名 -> 确定还没切过来
+          if (rName) {
+            return { matched: false, conflict: true, right, container };
+          }
+        }
+        return { matched: false, conflict: false, right, container };
+      };
+
+      // 若已经在当前目标窗口且右侧容器确认匹配，直接清缓存复用
+      if (item.isActive && checkRightPaneMatch().matched) {
+        DOMCache.clear();
+        return true;
+      }
+
+      // 切人前先断开旧会话的实时监听，杜绝切换瞬间把 B 窗口当 A 处理（P0-1）
+      this.clearMessageObserver();
+
+      const prevContainer = HRInteractionManager.getChatListContainer();
+      const prevMsgSnapshot = prevContainer
+        ? `${prevContainer.children.length}:${(prevContainer.lastElementChild?.textContent || "").slice(0, 40)}`
+        : "";
+      const prevPosition = this.getPositionName() || "";
+
+      const triggerClick = async (useNativeFallback = false) => {
+        const targetEl =
+          item.element.querySelector(".figure") ||
+          item.clickTarget ||
+          item.element;
+        if (useNativeFallback) {
+          try {
+            if (typeof targetEl.click === "function") targetEl.click();
+            const wrap = item.element.querySelector(".friend-content-warp, .friend-content");
+            if (wrap && wrap !== targetEl && typeof wrap.click === "function") {
+              wrap.click();
+            }
+            if (item.element !== targetEl && typeof item.element.click === "function") {
+              item.element.click();
+            }
+          } catch (_) {}
+        } else {
+          await this.simulateClick(targetEl);
+        }
+      };
+
+      try {
+        if (typeof item.element.scrollIntoView === "function") {
+          item.element.scrollIntoView({ behavior: "auto", block: "nearest" });
+        }
+      } catch (_) {}
+
+      await triggerClick(false);
+
+      const start = Date.now();
+      const timeout = CONFIG.CHAT.SWITCH_CHAT_TIMEOUT_MS || 3500;
+      let switched = false;
+      let retriedNative = false;
+      let lastCheck = { right: {}, container: null };
+      let lastNowActive = false;
+
+      const speedProfile = this.getChatSpeedProfile();
+      while (Date.now() - start < timeout) {
+        if (!state.isRunning || this.runToken !== token) return false;
+        await this.delay(speedProfile.switchPollStepMs);
+
+        const elapsed = Date.now() - start;
+        const check = checkRightPaneMatch();
+        lastCheck = check;
+
+        const nowActive =
+          item.element.classList.contains("selected") ||
+          item.element.classList.contains("active") ||
+          item.element.classList.contains("cur") ||
+          item.element.classList.contains("current") ||
+          item.element.getAttribute("aria-selected") === "true" ||
+          Boolean(
+            item.element.querySelector(
+              ".friend-content.selected, .friend-content-warp.selected, .selected, .active, .cur, .current"
+            )
+          );
+        lastNowActive = nowActive;
+
+        // 1. 右侧头部直接匹配目标 HR 姓名 -> 最高置信度确认切换成功
+        if (check.matched) {
+          switched = true;
+          break;
+        }
+
+        // 超过 600ms 仍未切过去，自动补发一次原生 click 兜底（兼容不同层级 Vue 事件绑定）
+        if (!retriedNative && elapsed >= 600) {
+          retriedNative = true;
+          await triggerClick(true);
+          continue;
+        }
+
+        if (!check.container) continue;
+
+        // 2. 右侧头部明确是另一位 HR -> 绝不放行（防止发错对象）
+        if (check.conflict) {
+          continue;
+        }
+
+        // 3. 右侧头部无法读到姓名（页面 DOM 改版兜底）：依赖选中态或消息/岗位实质变化确认
+        const curMsgSnapshot = `${check.container.children.length}:${(check.container.lastElementChild?.textContent || "").slice(0, 40)}`;
+        const msgChanged = curMsgSnapshot !== prevMsgSnapshot;
+        const posChanged = Boolean(
+          this.getPositionName() && this.getPositionName() !== prevPosition
+        );
+
+        if (
+          (nowActive && (msgChanged || posChanged || elapsed >= 700)) ||
+          (!hasTargetName && msgChanged) ||
+          (elapsed >= 1200 && (msgChanged || posChanged))
+        ) {
+          switched = true;
+          break;
+        }
+      }
+
+      DOMCache.clear();
+
+      if (!switched) {
+        const rightTitle =
+          lastCheck.right?.hrName ||
+          (lastCheck.right?.rawHeaderText || "").slice(0, 24) ||
+          "未读到";
+        this.log(
+          `切换会话超时（${item.hrName}${item.company ? " @ " + item.company : ""}｜右侧头部:${rightTitle}｜容器:${Boolean(lastCheck.container)}｜选中:${lastNowActive}），为避免发错消息已跳过`,
+          "warn"
+        );
+        // 超时补挂当前激活会话监听，避免 Observer 空窗（修复 P1-1）
+        const activeFallback = this.getChatListItems().find((i) => i.isActive);
+        if (activeFallback && state.isRunning && this.runToken === token) {
+          await this.setupMessageObserver(activeFallback, token);
+        }
+        return false;
+      }
+
+      // 智能等待右侧消息列表真正渲染就绪：网速快时按 switchSettleMs 立刻放行，慢网自动多等至最多 900ms，避免未加载完就判空闪切
+      const settleStart = Date.now();
+      const minSettle = speedProfile.switchSettleMs || 320;
+      const maxWaitMsgs = Math.max(minSettle, 900);
+      while (Date.now() - settleStart < maxWaitMsgs) {
+        if (!state.isRunning || this.runToken !== token) return false;
+        const elapsedSettle = Date.now() - settleStart;
+        const liveContainer = HRInteractionManager.getChatListContainer();
+        const curSnap = liveContainer
+          ? `${liveContainer.children.length}:${(liveContainer.lastElementChild?.textContent || "").slice(0, 40)}`
+          : "";
+        const hasRenderedMsgs = Boolean(liveContainer && liveContainer.children.length > 0);
+        if (
+          elapsedSettle >= minSettle &&
+          ((hasRenderedMsgs && curSnap !== prevMsgSnapshot) ||
+            (hasRenderedMsgs && elapsedSettle >= minSettle + 160))
+        ) {
+          break;
+        }
+        await this.delay(60);
+      }
+      return state.isRunning && this.runToken === token;
+    },
+
+    /**
+     * 判断该会话在自动轮询中是否需要点击进去检查（零无效点击预过滤）
+     */
+    _shouldInspectInPoll(item) {
+      const existing = ChatSessionManager.findSession(item);
+
+      // 1. 已明确拒绝：若开启了自动跳过拒绝，直接静默跳过
+      if (existing && existing.rejected && settings.autoSkipRejected) {
+        return { inspect: false, reason: "rejected" };
+      }
+
+      // 1.5 已识别为 HR 主动打招呼（非我方先发起）：零点击直接跳过
+      if (
+        existing &&
+        existing.initiator === "hr" &&
+        !existing.introSent &&
+        settings.onlyFollowUpUserInitiated
+      ) {
+        return { inspect: false, reason: "hr_initiated" };
+      }
+
+      // 2. 列表预览本身就已是明确拒绝语且未读：仍可不点或标记，但若有未读进一次确认后直接标拒绝
+      if (item.unreadCount > 0) {
+        return { inspect: true, reason: "unread" };
+      }
+
+      // 3. 尚未发送过附带自我介绍的新会话 -> 必须检查
+      if (!existing || !existing.introSent) {
+        if (settings.autoSendIntro || settings.autoSendResumeOnRequest) {
+          return { inspect: true, reason: "need_intro" };
+        }
+      }
+
+      // 4. 预览文本相对上次记录发生变化（可能对方回复了要简历或拒绝，但红点已被点掉）
+      if (
+        existing &&
+        item.previewSig &&
+        existing.lastPreviewSig &&
+        item.previewSig !== existing.lastPreviewSig
+      ) {
+        return { inspect: true, reason: "preview_changed" };
+      }
+
+      // 5. 预览文本疑似包含“简历”且还没发过简历 -> 立即检查
+      if (
+        existing &&
+        !existing.resumeSent &&
+        settings.autoSendResumeOnRequest &&
+        /简历|cv|resume|附件/i.test(item.previewSig)
+      ) {
+        return { inspect: true, reason: "preview_resume_hint" };
+      }
+
+      // 6. 已有记录且上次从未记过 previewSig -> 检查一次建立基线
+      if (existing && !existing.lastPreviewSig && existing.lastCheckedAt === 0) {
+        return { inspect: true, reason: "baseline" };
+      }
+
+      return { inspect: false, reason: "idle_no_change" };
+    },
+
+    /**
+     * 聊天页主调度入口：彻底分流「仅新消息」与「自动轮询」双模式
+     */
+    async handleChatPage(token) {
+      if (!state.isRunning || this.runToken !== token) return;
+
+      const risk = this.detectRiskOrLimitModal();
+      if (risk.hit) {
+        this._stopWithAlert(risk.message, "error");
         return;
       }
 
-      this.currentMonitoredHR = hrKey;
-      this.resetMessageState();
-
-      if (this.messageObserver) {
-        this.messageObserver.disconnect();
-        this.messageObserver = null;
+      if (settings.communicationMode === "auto") {
+        await this.runAutoPollCycle(token);
+      } else {
+        await this.runNewOnlyCycle(token);
       }
-
-      if (
-        settings.communicationIncludeKeywords &&
-        settings.communicationIncludeKeywords.trim()
-      ) {
-        await this.simulateClick(latestChatLi.querySelector(".figure"));
-        await this.delay(CONFIG.OPERATION_INTERVAL * 2);
-
-        const positionName = this.getPositionName();
-        const includeKeywords = parseKeywords(
-          settings.communicationIncludeKeywords
-        );
-
-        const isMatch = matchKeywords(
-          positionName,
-          includeKeywords,
-          settings.communicationKeywordMatchMode
-        );
-
-        if (!isMatch) {
-          this.log(
-            `跳过岗位，未满足${getKeywordMatchModeLabel(
-              settings.communicationKeywordMatchMode
-            )}[${includeKeywords.join(", ")}]`
-          );
-
-          if (settings.communicationMode === "auto") {
-            await this.scrollUserList();
-          }
-          return;
-        }
-      }
-
-      if (!latestChatLi.classList.contains("last-clicked")) {
-        await this.simulateClick(latestChatLi.querySelector(".figure"));
-        latestChatLi.classList.add("last-clicked");
-
-        await this.delay(CONFIG.OPERATION_INTERVAL);
-        await HRInteractionManager.handleHRInteraction(hrKey, {
-          hrName: name,
-          company,
-          ...this.consumePendingJobContext(company),
-        });
-
-        if (settings.communicationMode === "auto") {
-          await this.scrollUserList();
-        }
-      }
-
-      await this.setupMessageObserver(hrKey);
     },
 
-    async scrollUserList() {
-      const userListContent = document.querySelector(".user-list-content");
-      if (userListContent) {
-        const totalHeight = userListContent.scrollHeight;
-        const clientHeight = userListContent.clientHeight;
-        const maxScrollTop = totalHeight - clientHeight;
+    /**
+     * 模式一：仅新消息（new-only）
+     * 业务定位：不翻页乱扫老列表；
+     * 1) 专注捕捉我方刚发第 1 条打招呼冒到顶部的新会话 -> 自动接续发送模板话语（每会话严格仅发 1 次并打标）；
+     * 2) 监听我方主动发起过的会话的新回复（未读红点或预览变更）-> 对方要简历则自动发简历，对方拒绝则永久静默；
+     * 3) 遇到 HR 主动给我打招呼的陌生会话 -> 识别并标记跳过，绝不被动发送模板话语！
+     */
+    async runNewOnlyCycle(token) {
+      const speedProfile = this.getChatSpeedProfile();
+      state.chatStats.currentAction = "监听新发起与回复";
+      UI.updateStatusBar();
 
-        if (maxScrollTop <= 0) {
+      const items = this.getChatListItems();
+      if (items.length === 0) {
+        await this.cancellableDelay(speedProfile.newOnlyScanMs, token);
+        return;
+      }
+
+      const isFirstScan = !this._initialActiveChecked;
+      if (isFirstScan) {
+        this._initialActiveChecked = true;
+        const activeItem = items.find((i) => i.isActive);
+        if (activeItem) {
+          await this.withConversationLock(async () => {
+            if (!state.isRunning || this.runToken !== token) return;
+            await HRInteractionManager.processConversation({
+              uid: activeItem.uid,
+              hrName: activeItem.hrName,
+              company: activeItem.company,
+              jobTitle: activeItem.jobTitle,
+              previewSig: activeItem.previewSig,
+              ...this.consumePendingJobContext(activeItem.company, activeItem.jobTitle),
+            });
+          });
+          this._seenListPreviews.set(activeItem.key, activeItem.previewSig);
+          await this.setupMessageObserver(activeItem, token);
+        }
+      }
+
+      // 扩大顶部扫描窗口至前 30 条（不翻页、零额外开销），兼容电脑+手机双端并发海投峰值
+      const topWindow = items.slice(0, CONFIG.CHAT.NEW_ONLY_TOP_WINDOW || 30);
+      const candidates = [];
+
+      topWindow.forEach((item) => {
+        const existing = ChatSessionManager.findSession(item);
+        const prevPreview = this._seenListPreviews.get(item.key);
+        const isNewlyAppeared = !isFirstScan && prevPreview === undefined;
+        const previewChanged =
+          prevPreview !== undefined &&
+          item.previewSig &&
+          item.previewSig !== prevPreview;
+
+        // 更新内存预览基线
+        this._seenListPreviews.set(item.key, item.previewSig);
+
+        // 已拒绝会话：静默跳过，绝不发送新消息
+        if (existing && existing.rejected && settings.autoSkipRejected) {
           return;
         }
 
-        const scrollSteps = Math.floor(Math.random() * 3) + 3;
-
-        for (let i = 0; i < scrollSteps; i++) {
-          const randomTop = Math.floor(Math.random() * maxScrollTop);
-
-          userListContent.scrollTo({
-            top: randomTop,
-            behavior: "smooth",
-          });
-
-          const randomDelay = Math.floor(Math.random() * 2000) + 1000;
-          await this.delay(randomDelay);
+        // 已标记为 HR 主动打招呼（非我方先发起）：零点击静默跳过
+        if (
+          existing &&
+          existing.initiator === "hr" &&
+          !existing.introSent &&
+          settings.onlyFollowUpUserInitiated
+        ) {
+          return;
         }
 
-        const finalPosition = Math.random() > 0.5 ? maxScrollTop : 0;
-        userListContent.scrollTo({
-          top: finalPosition,
-          behavior: "smooth",
-        });
+        // 优先级 1：我刚在电脑或手机端打完招呼，新冒出来的顶部会话（即便无未读红点！）-> 立刻进去核验并补发模板话语
+        if (isNewlyAppeared && (!existing || !existing.introSent)) {
+          candidates.push({ item, priority: 1, trigger: "我方新打招呼" });
+          return;
+        }
+
+        // 优先级 2：我方已发起/待核验会话收到未读新消息（例如 HR 回复“发份简历”或“不太合适”）
+        if (item.unreadCount > 0) {
+          candidates.push({ item, priority: 2, trigger: "新回复未读" });
+          return;
+        }
+
+        // 优先级 3：列表预览文本发生变化（可能 HR 刚发了消息或手机端首条招呼刚同步过来）
+        if (previewChanged) {
+          candidates.push({ item, priority: 3, trigger: "消息变动" });
+          return;
+        }
+
+        // 优先级 4：顶部前 30 条中尚未核验过，或上次为手机端刚建会话的空对话（短冷却重试最多 2 次）
+        const canRetryEmpty =
+          existing &&
+          !existing.introSent &&
+          existing.initiator === "unknown" &&
+          (Number(existing.emptyRetryCount) || 0) > 0 &&
+          (Number(existing.emptyRetryCount) || 0) <=
+            (CONFIG.CHAT.EMPTY_CHAT_RETRY_MAX || 2) &&
+          Date.now() - (existing.lastCheckedAt || 0) >=
+            (CONFIG.CHAT.EMPTY_CHAT_RETRY_COOLDOWN_MS || 2500);
+
+        if (
+          settings.autoSendIntro &&
+          (!existing ||
+            (!existing.introSent && !existing.lastCheckedAt) ||
+            canRetryEmpty)
+        ) {
+          candidates.push({
+            item,
+            priority: 4,
+            trigger: canRetryEmpty ? "复检新同步会话" : "顶部待核验新会话",
+          });
+        }
+      });
+
+      // 把首次扫描时剩余列表项也写入基线，防止后续误当成新冒出
+      if (isFirstScan) {
+        for (const it of items) {
+          if (!this._seenListPreviews.has(it.key)) {
+            this._seenListPreviews.set(it.key, it.previewSig);
+          }
+        }
       }
+
+      candidates.sort((a, b) => a.priority - b.priority);
+
+      const sentActions = new Set([
+        "sent_intro",
+        "intro_incomplete",
+        "sent_resume_on_request",
+        "ai_replied",
+        "agreed_contact_card",
+      ]);
+
+      for (const { item, trigger } of candidates) {
+        if (!state.isRunning || this.runToken !== token) return;
+
+        state.chatStats.currentAction = `${trigger}: ${item.hrName}`;
+        UI.updateStatusBar();
+
+        let processedItem = false;
+        let lastRes = null;
+        await this.withConversationLock(async () => {
+          if (!state.isRunning || this.runToken !== token) return;
+          const ok = await this.switchToChatItem(item, token);
+          if (!ok) return;
+          processedItem = true;
+          lastRes = await HRInteractionManager.processConversation({
+            uid: item.uid,
+            hrName: item.hrName,
+            company: item.company,
+            jobTitle: item.jobTitle,
+            previewSig: item.previewSig,
+            ...this.consumePendingJobContext(item.company, item.jobTitle),
+          });
+          await this.setupMessageObserver(item, token);
+        });
+
+        if (!processedItem) continue;
+        if (!state.isRunning || this.runToken !== token) return;
+        const baseWait = sentActions.has(lastRes?.action)
+          ? speedProfile.afterActionMs
+          : speedProfile.afterSkipMs;
+        await this.cancellableDelay(
+          settings.randomDelayEnabled && sentActions.has(lastRes?.action)
+            ? Math.round(baseWait * (0.8 + Math.random() * 0.45))
+            : baseWait,
+          token
+        );
+      }
+
+      // 确保当前激活窗口始终有实时监听（复用已抓到的 items 避免重复触发布局）
+      const currentActive =
+        candidates.length > 0
+          ? this.getChatListItems().find((i) => i.isActive)
+          : items.find((i) => i.isActive);
+      if (
+        currentActive &&
+        (!this.messageObserver || this.currentMonitoredHR !== currentActive.key)
+      ) {
+        await this.setupMessageObserver(currentActive, token);
+      }
+
+      state.chatStats.currentAction = "监听新发起与回复中";
+      UI.updateStatusBar();
+
+      await this.cancellableDelay(speedProfile.newOnlyScanMs, token);
+    },
+
+    /**
+     * 模式二：自动轮询（auto）
+     * - 每轮先处理未读红点，再自上而下顺序翻页巡检联系人列表
+     * - 零无效点击预过滤：已拒绝直接跳过；已发自我介绍且预览无变化直接跳过
+     * - 支持平滑翻页、最大深度上限、随时中断与轮间安静休眠
+     */
+    async runAutoPollCycle(token) {
+      state.chatStats.pollRound = (state.chatStats.pollRound || 0) + 1;
+      const round = state.chatStats.pollRound;
+      const maxDepth = Math.max(
+        5,
+        Number(settings.chatPollMaxDepth) || CONFIG.CHAT.MAX_POLL_ITEMS
+      );
+
+      state.chatStats.currentAction = `第${round}轮轮询`;
+      UI.updateStatusBar();
+
+      const scrollBox = this.getUserListScrollContainer();
+      if (scrollBox && scrollBox.scrollTop > 0) {
+        try {
+          scrollBox.scrollTo({ top: 0, behavior: "smooth" });
+        } catch (_) {
+          scrollBox.scrollTop = 0;
+        }
+        await this.cancellableDelay(550, token);
+      }
+
+      const roundVisited = new Set();
+      let inspectedCount = 0;
+      let roundIntro = 0;
+      let roundResume = 0;
+      let roundRejected = 0;
+      let roundHrInitiated = 0;
+      let roundSkippedIdle = 0;
+      let stagnantScrolls = 0;
+
+      while (state.isRunning && this.runToken === token) {
+        const risk = this.detectRiskOrLimitModal();
+        if (risk.hit) {
+          this._stopWithAlert(risk.message, "error");
+          return;
+        }
+
+        const visibleItems = this.getChatListItems();
+        if (visibleItems.length === 0) {
+          this.log("暂未检测到左侧联系人列表，稍后重试", "warn");
+          break;
+        }
+
+        // 未读红点会话优先排到当前视口最前面处理
+        const orderedItems = [
+          ...visibleItems.filter((i) => i.unreadCount > 0),
+          ...visibleItems.filter((i) => i.unreadCount === 0),
+        ];
+
+        const maxTotalScan = maxDepth * 4;
+        for (const item of orderedItems) {
+          if (!state.isRunning || this.runToken !== token) return;
+          if (inspectedCount >= maxDepth || roundVisited.size >= maxTotalScan) break;
+          if (roundVisited.has(item.key)) continue;
+
+          roundVisited.add(item.key);
+          this._seenListPreviews.set(item.key, item.previewSig);
+
+          const decision = this._shouldInspectInPoll(item);
+          if (!decision.inspect) {
+            if (decision.reason === "rejected") {
+              roundRejected++;
+            } else if (decision.reason === "hr_initiated") {
+              roundHrInitiated++;
+            } else {
+              roundSkippedIdle++;
+            }
+            continue;
+          }
+
+          state.chatStats.currentAction = `轮询(${inspectedCount + 1}/${maxDepth}): ${item.hrName}`;
+          UI.updateStatusBar();
+
+          let res = null;
+          let switched = false;
+          await this.withConversationLock(async () => {
+            if (!state.isRunning || this.runToken !== token) return;
+            switched = await this.switchToChatItem(item, token);
+            if (!switched) return;
+            inspectedCount++;
+            res = await HRInteractionManager.processConversation({
+              uid: item.uid,
+              hrName: item.hrName,
+              company: item.company,
+              jobTitle: item.jobTitle,
+              previewSig: item.previewSig,
+              ...this.consumePendingJobContext(item.company, item.jobTitle),
+            });
+            await this.setupMessageObserver(item, token);
+          });
+
+          if (!switched) continue;
+
+          if (res?.action === "sent_intro") roundIntro++;
+          else if (res?.action === "sent_resume_on_request") roundResume++;
+          else if (res?.action === "marked_rejected" || res?.action === "skipped_rejected") {
+            roundRejected++;
+          } else if (res?.action === "skipped_hr_initiated") {
+            roundHrInitiated++;
+          }
+
+          if (!state.isRunning || this.runToken !== token) return;
+          const pollSpeed = this.getChatSpeedProfile();
+          const didSend =
+            res?.action === "sent_intro" ||
+            res?.action === "intro_incomplete" ||
+            res?.action === "sent_resume_on_request" ||
+            res?.action === "ai_replied" ||
+            res?.action === "agreed_contact_card";
+          const pollWait = didSend ? pollSpeed.afterActionMs : pollSpeed.afterSkipMs;
+          await this.cancellableDelay(
+            settings.randomDelayEnabled && didSend
+              ? Math.round(pollWait * (0.8 + Math.random() * 0.45))
+              : pollWait,
+            token
+          );
+        }
+
+        if (inspectedCount >= maxDepth || roundVisited.size >= maxTotalScan) {
+          break;
+        }
+
+        // 平滑向下翻页加载更多联系人
+        if (!scrollBox) break;
+        const maxScrollTop = scrollBox.scrollHeight - scrollBox.clientHeight;
+        if (maxScrollTop <= 4 || scrollBox.scrollTop >= maxScrollTop - 8) {
+          break;
+        }
+
+        const beforeTop = scrollBox.scrollTop;
+        const stepPx = Math.max(220, Math.round(scrollBox.clientHeight * 0.72));
+        const nextTop = Math.min(maxScrollTop, beforeTop + stepPx);
+        try {
+          scrollBox.scrollTo({ top: nextTop, behavior: "smooth" });
+        } catch (_) {
+          scrollBox.scrollTop = nextTop;
+        }
+
+        const alive = await this.cancellableDelay(
+          this.getChatSpeedProfile().pollScrollWaitMs,
+          token
+        );
+        if (!alive) return;
+
+        if (Math.abs(scrollBox.scrollTop - beforeTop) < 4) {
+          stagnantScrolls++;
+          if (stagnantScrolls >= 2) break;
+        } else {
+          stagnantScrolls = 0;
+        }
+      }
+
+      if (!state.isRunning || this.runToken !== token) return;
+
+      this.log(
+        `第 ${round} 轮自动轮询完成：扫描 ${roundVisited.size} 人，切入 ${inspectedCount} 人（发模板 ${roundIntro} / 发简历 ${roundResume} / 跳过拒绝 ${roundRejected} / 跳过HR主动 ${roundHrInitiated} / 无变化 ${roundSkippedIdle}）`,
+        roundIntro > 0 || roundResume > 0 ? "success" : "info"
+      );
+
+      // 轮询结束平滑回到顶部，并确保当前激活窗口已挂载实时监听（修复 P1-1 休眠期空窗）
+      if (scrollBox && scrollBox.scrollTop > 0) {
+        try {
+          scrollBox.scrollTo({ top: 0, behavior: "smooth" });
+        } catch (_) {
+          scrollBox.scrollTop = 0;
+        }
+      }
+      const activeAfterPoll = this.getChatListItems().find((i) => i.isActive);
+      if (activeAfterPoll && (!this.messageObserver || this.currentMonitoredHR !== activeAfterPoll.key)) {
+        await this.setupMessageObserver(activeAfterPoll, token);
+      }
+
+      state.chatStats.currentAction = `第${round}轮休眠待命`;
+      UI.updateStatusBar();
+
+      const basePause = this.getChatSpeedProfile().pollRoundPauseMs;
+      const pauseMs = settings.randomDelayEnabled
+        ? Math.round(basePause * (0.8 + Math.random() * 0.45))
+        : basePause;
+      await this.cancellableDelay(pauseMs, token, { wakeOnUnread: true });
     },
 
     resetMessageState() {
       this.lastProcessedMessage = null;
       this.processingMessage = false;
+      this._pendingReprocess = false;
     },
 
-    async setupMessageObserver(hrKey) {
-      const chatContainer = await this.waitForElement(".chat-message .im-list");
+    /**
+     * 对当前激活的聊天窗口挂载防抖 MutationObserver（监听新到达的对方消息或系统拒绝提示，绑定 runToken 防串话）
+     */
+    async setupMessageObserver(itemContext = {}, boundToken = this.runToken) {
+      const chatContainer = HRInteractionManager.getChatListContainer();
       if (!chatContainer) return;
 
-      this.messageObserver = new MutationObserver(async (mutations) => {
-        if (this.processingMessage) return;
+      const hrKey =
+        typeof itemContext === "string"
+          ? itemContext
+          : itemContext.key || `${itemContext.hrName || ""}-${itemContext.company || ""}`;
 
-        let hasNewFriendMessage = false;
+      if (
+        this.currentMonitoredHR === hrKey &&
+        this.messageObserver &&
+        this._observedContainer === chatContainer
+      ) {
+        return;
+      }
+
+      this.clearMessageObserver();
+      this.currentMonitoredHR = hrKey;
+      this._observedContainer = chatContainer;
+
+      const scheduleReprocess = () => {
+        if (!state.isRunning || this.runToken !== boundToken) return;
+        if (this.processingMessage || this._conversationBusy) {
+          this._pendingReprocess = true;
+          return;
+        }
+        if (this._messageDebounceTimer) {
+          clearTimeout(this._messageDebounceTimer);
+        }
+        this._messageDebounceTimer = setTimeout(() => {
+          this._messageDebounceTimer = null;
+          this.handleNewMessage(itemContext, boundToken);
+        }, CONFIG.CHAT.MESSAGE_DEBOUNCE_MS || 650);
+      };
+
+      this.messageObserver = new MutationObserver((mutations) => {
+        if (!state.isRunning || this.runToken !== boundToken) return;
+
+        let hasRelevantAddition = false;
         for (const mutation of mutations) {
           if (mutation.type === "childList" && mutation.addedNodes.length > 0) {
-            hasNewFriendMessage = Array.from(mutation.addedNodes).some((node) =>
-              node.classList?.contains("item-friend")
-            );
-            if (hasNewFriendMessage) break;
+            for (const node of mutation.addedNodes) {
+              if (!node || node.nodeType !== 1) continue;
+              const cls = String(node.className || "");
+              if (
+                cls.includes("item-friend") ||
+                cls.includes("item-system") ||
+                cls.includes("msg-system") ||
+                node.querySelector?.(".item-friend, .message-card-wrap, .msg-system")
+              ) {
+                hasRelevantAddition = true;
+                break;
+              }
+            }
           }
+          if (hasRelevantAddition) break;
         }
 
-        if (hasNewFriendMessage) {
-          await this.handleNewMessage(hrKey);
+        if (hasRelevantAddition) {
+          scheduleReprocess();
         }
       });
 
@@ -6367,74 +9592,92 @@
       });
     },
 
-    async handleNewMessage(hrKey) {
-      if (!state.isRunning) return;
-      if (this.processingMessage) return;
+    /**
+     * 当前打开的聊天框收到对方新消息或系统提示时的防抖串行处理（受全局会话锁保护，无并发重发）
+     */
+    async handleNewMessage(itemContext = {}, expectedToken = this.runToken) {
+      if (!state.isRunning || this.runToken !== expectedToken) return;
+      if (this.processingMessage || this._conversationBusy) {
+        this._pendingReprocess = true;
+        return;
+      }
 
       this.processingMessage = true;
+      this._pendingReprocess = false;
 
       try {
-        await this.delay(CONFIG.OPERATION_INTERVAL);
+        await this.withConversationLock(async () => {
+          if (!state.isRunning || this.runToken !== expectedToken) return;
 
-        const lastMessage = await this.getLastFriendMessageText();
-        if (!lastMessage) return;
+          const ctx =
+            typeof itemContext === "string"
+              ? {
+                  hrName: itemContext.split("-")[0],
+                  company: itemContext.split("-").slice(1).join("-"),
+                }
+              : itemContext;
 
-        const cleanedMessage = this.cleanMessage(lastMessage);
-        const shouldSendResumeOnly = cleanedMessage.includes("简历");
-
-        if (cleanedMessage === this.lastProcessedMessage) return;
-
-        this.lastProcessedMessage = cleanedMessage;
-        this.log(`已同意交换，对方: ${lastMessage}`);
-
-        await this.delay(CONFIG.DELAYS.MEDIUM_SHORT);
-        const updatedMessage = await this.getLastFriendMessageText();
-        if (
-          updatedMessage &&
-          this.cleanMessage(updatedMessage) !== cleanedMessage
-        ) {
-          await this.handleNewMessage(hrKey);
-          return;
-        }
-
-        const autoSendResume = settings.useAutoSendResume;
-        const autoReplyEnabled = settings.autoReply;
-
-        if (shouldSendResumeOnly && autoSendResume) {
-          this.log('对方提到"简历"，正在发送简历');
-          const sent = await HRInteractionManager.sendResume();
-          if (sent) {
-            state.hrInteractions.sentResumeHRs.add(hrKey);
-            StatePersistence.saveState();
-            this.log(`已向 ${hrKey} 发送简历`);
+          // 二次校验：当前右侧窗口必须仍是该监听会话，防止切人期间残留回调串话
+          const expectedKey =
+            typeof itemContext === "string"
+              ? itemContext
+              : itemContext.key || `${ctx.hrName || ""}-${ctx.company || ""}`;
+          if (this.currentMonitoredHR && expectedKey && this.currentMonitoredHR !== expectedKey) {
+            return;
           }
-        } else if (autoReplyEnabled) {
-          await HRInteractionManager.handleHRInteraction(hrKey);
-        }
 
-        await this.delay(CONFIG.DELAYS.MEDIUM_SHORT);
+          const liveHeader = this.getRightPaneHeaderInfo();
+          const liveName = (liveHeader.hrName || "").toLowerCase();
+          const liveRaw = (liveHeader.rawHeaderText || "").toLowerCase();
+          const expectedName = (ctx.hrName || "").toLowerCase();
+          if (
+            expectedName &&
+            expectedName !== "未知" &&
+            liveName &&
+            !liveName.includes(expectedName) &&
+            !expectedName.includes(liveName) &&
+            !(liveRaw && liveRaw.includes(expectedName))
+          ) {
+            return;
+          }
+
+          const snap = HRInteractionManager.collectConversationSnapshot(ctx);
+          if (!snap.lastFriendSig || snap.lastFriendSig === this.lastProcessedMessage) {
+            return;
+          }
+          this.lastProcessedMessage = snap.lastFriendSig;
+
+          const latestPreview =
+            snap.recentFriendMessages[snap.recentFriendMessages.length - 1] ||
+            (snap.cards.length > 0 ? `[卡片] ${snap.cards[snap.cards.length - 1].text}` : "");
+          if (latestPreview) {
+            this.log(`收到实时新消息（${snap.hrName || "对方"}）：${latestPreview.slice(0, 50)}`);
+          }
+
+          await HRInteractionManager.processConversation(ctx);
+        });
       } catch (error) {
-        this.log(`处理消息出错: ${error.message}`);
+        this.log(`处理实时新消息出错: ${error.message}`, "error");
       } finally {
         this.processingMessage = false;
+        if (this._pendingReprocess && state.isRunning && this.runToken === expectedToken) {
+          this._pendingReprocess = false;
+          if (this._reprocessTimer) clearTimeout(this._reprocessTimer);
+          this._reprocessTimer = setTimeout(() => {
+            this._reprocessTimer = null;
+            this.handleNewMessage(itemContext, expectedToken);
+          }, 350);
+        }
       }
     },
 
     cleanMessage(message) {
-      if (!message) return "";
-
-      let clean = message.replace(/<[^>]*>/g, "");
-      clean = clean
-        .trim()
-        .replace(/\s+/g, " ")
-        .replace(/[\u200B-\u200D\uFEFF]/g, "");
-      return clean;
+      return ChatIntentAnalyzer.normalizeText(message);
     },
 
     getLatestChatLi() {
-      return document.querySelector(
-        'ul[role="group"] li[role="listitem"][class]:has(.friend-content-warp)'
-      );
+      const items = this.getChatListItems();
+      return items.length > 0 ? items[0].element : null;
     },
 
     getPositionName() {
@@ -6488,52 +9731,99 @@
     },
 
     /**
-     * 读取并消费列表页暂存的职位上下文（含JD），传给打招呼流程
-     * 校验时效（10分钟）与公司一致性，防止把上一个职位的JD用到当前会话
-     * @param {string} chatCompany - 聊天会话列表项里显示的公司名
-     * @returns {{jobTitle:string, company:string, salary:string, jd:string}} 校验通过返回上下文，否则空对象
+     * 读取并消费列表页暂存的职位上下文队列（支持公司 + 职位精准匹配，防止海投串 JD）
      */
-    consumePendingJobContext(chatCompany) {
+    consumePendingJobContext(chatCompany, chatJobTitle = "") {
       const storageKey = CONFIG.STORAGE_KEYS.PENDING_JOB_CONTEXT;
       try {
         const raw = localStorage.getItem(storageKey);
         if (!raw) return {};
 
-        const ctx = JSON.parse(raw);
-        if (!ctx || typeof ctx !== "object") {
-          localStorage.removeItem(storageKey);
-          return {};
-        }
-        if (!ctx.jd || !String(ctx.jd).trim()) {
-          localStorage.removeItem(storageKey);
-          return {};
-        }
-        if (Date.now() - (ctx.ts || 0) > CONFIG.PENDING_JOB_CONTEXT_TTL_MS) {
+        const parsed = JSON.parse(raw);
+        let queue = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === "object"
+            ? [parsed]
+            : [];
+
+        const now = Date.now();
+        queue = queue.filter(
+          (ctx) =>
+            ctx &&
+            typeof ctx === "object" &&
+            ctx.jd &&
+            String(ctx.jd).trim() &&
+            now - (ctx.ts || 0) <= CONFIG.PENDING_JOB_CONTEXT_TTL_MS
+        );
+
+        if (queue.length === 0) {
           localStorage.removeItem(storageKey);
           return {};
         }
 
-        // 公司名一致才可用（聊天列表公司名可能被截断，做双向包含式校验）
         const normalize = (s) =>
           String(s || "")
             .trim()
             .toLowerCase()
-            .replace(/\s+/g, "");
-        const pendingCompany = normalize(ctx.company);
+            .replace(/[·•\s]+/g, "");
         const currentCompany = normalize(chatCompany);
-        const companyMatch =
-          pendingCompany &&
-          currentCompany &&
-          (pendingCompany === currentCompany ||
-            pendingCompany.includes(currentCompany) ||
-            currentCompany.includes(pendingCompany));
-        if (!companyMatch) {
-          // 公司对不上说明当前会话不是这个上下文对应的职位，保留待真正对应会话消费
+        const currentTitle = normalize(chatJobTitle);
+        if (!currentCompany) {
+          localStorage.setItem(storageKey, JSON.stringify(queue));
           return {};
         }
 
-        localStorage.removeItem(storageKey);
-        this.log(`已匹配职位上下文：${ctx.title || "未知职位"} @ ${ctx.company || "未知公司"}`);
+        const isCompanyMatch = (c) => {
+          const p = normalize(c);
+          return (
+            Boolean(p) &&
+            (p === currentCompany ||
+              p.includes(currentCompany) ||
+              currentCompany.includes(p))
+          );
+        };
+
+        // 优先同时匹配公司+职位名，其次匹配同公司最新一条
+        let hitIdx = -1;
+        if (currentTitle) {
+          for (let i = queue.length - 1; i >= 0; i--) {
+            const pTitle = normalize(queue[i].title);
+            if (
+              isCompanyMatch(queue[i].company) &&
+              pTitle &&
+              (pTitle === currentTitle ||
+                pTitle.includes(currentTitle) ||
+                currentTitle.includes(pTitle))
+            ) {
+              hitIdx = i;
+              break;
+            }
+          }
+        }
+        if (hitIdx < 0) {
+          for (let i = queue.length - 1; i >= 0; i--) {
+            if (isCompanyMatch(queue[i].company)) {
+              hitIdx = i;
+              break;
+            }
+          }
+        }
+
+        if (hitIdx < 0) {
+          localStorage.setItem(storageKey, JSON.stringify(queue));
+          return {};
+        }
+
+        const [ctx] = queue.splice(hitIdx, 1);
+        if (queue.length > 0) {
+          localStorage.setItem(storageKey, JSON.stringify(queue));
+        } else {
+          localStorage.removeItem(storageKey);
+        }
+
+        this.log(
+          `已匹配职位上下文：${ctx.title || "未知职位"} @ ${ctx.company || "未知公司"}`
+        );
         return {
           jobTitle: String(ctx.title || "").trim(),
           company: String(ctx.company || "").trim(),
@@ -6603,20 +9893,26 @@
       }
     },
 
-    async aiReply() {
-      if (!state.isRunning) return;
+    async aiReply(overrideMessage = "") {
+      if (!state.isRunning) return false;
       try {
-        const autoReplyEnabled = JSON.parse(
-          localStorage.getItem("autoReply") || "false"
-        );
-        if (!autoReplyEnabled) {
+        if (!state.settings.autoReply) {
           return false;
         }
 
-        const lastMessage = await this.getLastFriendMessageText();
+        const lastMessage =
+          overrideMessage || (await this.getLastFriendMessageText());
         if (!lastMessage) return false;
 
-        const today = new Date().toISOString().split("T")[0];
+        // 兜底：拒绝消息绝不触发 AI 回复
+        if (
+          state.settings.autoSkipRejected &&
+          ChatIntentAnalyzer.analyzeRejection({ friendMessages: [lastMessage] }).rejected
+        ) {
+          return false;
+        }
+
+        const today = getLocalDateStr();
         if (state.ai.lastAiDate !== today) {
           state.ai.replyCount = 0;
           state.ai.lastAiDate = today;
@@ -6625,43 +9921,23 @@
 
         const maxReplies = 10;
         if (state.ai.replyCount >= maxReplies) {
-          this.log(`AI回复已达上限`);
+          this.log(`今日 AI 回复已达上限（${maxReplies} 条）`, "warn");
           return false;
         }
 
         const aiReplyText = await this.requestAi(lastMessage);
         if (!aiReplyText) return false;
 
-        this.log(`AI回复: ${aiReplyText.slice(0, 30)}...`);
+        const sent = await HRInteractionManager.sendCustomReply(aiReplyText);
+        if (!sent) return false;
+
+        this.log(`AI回复: ${aiReplyText.slice(0, 30)}...`, "success");
         state.ai.replyCount++;
         StatePersistence.saveState();
-
-        const inputBox = await this.waitForElement("#chat-input");
-        if (!inputBox) return false;
-
-        inputBox.textContent = "";
-        inputBox.focus();
-        document.execCommand("insertText", false, aiReplyText);
-        await this.delay(CONFIG.OPERATION_INTERVAL / 10);
-
-        const sendButton = DOMCache.get(".btn-send");
-        if (sendButton) {
-          await this.simulateClick(sendButton);
-        } else {
-          const enterKeyEvent = new KeyboardEvent("keydown", {
-            key: "Enter",
-            keyCode: 13,
-            code: "Enter",
-            which: 13,
-            bubbles: true,
-          });
-          inputBox.dispatchEvent(enterKeyEvent);
-        }
-
         return true;
       } catch (error) {
-        ErrorHandler.handle(error, 'Core.aiReply');
-        this.log(`AI回复出错: ${error.message}`);
+        ErrorHandler.handle(error, "Core.aiReply");
+        this.log(`AI回复出错: ${error.message}`, "warn");
         return false;
       }
     },
@@ -6737,7 +10013,7 @@
 
     async getLastFriendMessageText() {
       try {
-        const chatContainer = DOMCache.get(".chat-message .im-list");
+        const chatContainer = HRInteractionManager.getChatListContainer();
         if (!chatContainer) return null;
 
         const friendMessages = Array.from(
@@ -6746,10 +10022,10 @@
         if (friendMessages.length === 0) return null;
 
         const lastMessageEl = friendMessages[friendMessages.length - 1];
-        const textEl = lastMessageEl.querySelector(".text span");
+        const textEl = lastMessageEl.querySelector(".text span, .text");
         return textEl?.textContent?.trim() || null;
       } catch (error) {
-        ErrorHandler.handle(error, 'Core.getLastFriendMessageText');
+        ErrorHandler.handle(error, "Core.getLastFriendMessageText");
         this.log(`获取消息出错: ${error.message}`);
         return null;
       }
@@ -6774,14 +10050,19 @@
         element.dispatchEvent(event);
       };
 
+      const stepDelay =
+        UI.currentPageType === UI.PAGE_TYPES.CHAT || location.pathname.includes("/chat")
+          ? this.getChatSpeedProfile().clickStepMs
+          : CONFIG.DELAYS.SHORT;
+
       dispatchMouseEvent("mouseover");
-      await this.delay(CONFIG.DELAYS.SHORT);
+      await this.delay(stepDelay);
       dispatchMouseEvent("mousemove");
-      await this.delay(CONFIG.DELAYS.SHORT);
+      await this.delay(stepDelay);
       dispatchMouseEvent("mousedown", { button: 0 });
-      await this.delay(CONFIG.DELAYS.SHORT);
+      await this.delay(stepDelay);
       dispatchMouseEvent("mouseup", { button: 0 });
-      await this.delay(CONFIG.DELAYS.SHORT);
+      await this.delay(stepDelay);
       dispatchMouseEvent("click", { button: 0 });
     },
 
@@ -7286,17 +10567,27 @@
 
     if (state.isRunning) {
       UI.setActivePanelTab("log");
+      state.chatStats.pollRound = 0;
+      state.chatStats.currentAction =
+        settings.communicationMode === "auto" ? "启动自动轮询" : "监听新发起与回复";
       UI.updateControlButtonState();
-      Core.log(`开始智能聊天，时间：${new Date().toLocaleTimeString()}`, "success");
+      const modeDesc =
+        settings.communicationMode === "auto"
+          ? "自动轮询（顺序巡检）"
+          : "仅新消息（我先打招呼→自动补模板+跟进回复）";
+      Core.log(
+        `开始智能聊天 [${modeDesc}]，时间：${new Date().toLocaleTimeString()}`,
+        "success"
+      );
+      Core.log(
+        `策略：仅我先打招呼[${settings.onlyFollowUpUserInitiated ? "开" : "关"}]｜模板仅发1次[${settings.autoSendIntro ? "开" : "关"}]｜要简历自动发[${settings.autoSendResumeOnRequest ? "开" : "关"}]｜拒绝自动静默[${settings.autoSkipRejected ? "开" : "关"}]`
+      );
       Core.startProcessing();
     } else {
       state.isRunning = false;
       Core.runToken++;
-
-      if (Core.messageObserver) {
-        Core.messageObserver.disconnect();
-        Core.messageObserver = null;
-      }
+      Core.clearMessageObserver();
+      state.chatStats.currentAction = "待命";
 
       UI.updateControlButtonState();
       Core.log(`停止智能聊天，时间：${new Date().toLocaleTimeString()}`, "warn");
@@ -7352,45 +10643,75 @@
     }
   }
 
-  if (document.readyState === "complete") {
-    init();
-  } else {
-    window.addEventListener("load", init, { once: true });
-  }
+  const _skipAutoInit =
+    typeof globalThis !== "undefined" && Boolean(globalThis.__BOSS_HELPER_SKIP_AUTO_INIT__);
 
-  // 轻量 SPA 路由变化监听（替代全文档 MutationObserver，零性能损耗）
-  (function setupLightweightRouteWatcher() {
-    let lastUrl = location.href;
-    const onUrlChange = () => {
-      const currentUrl = location.href;
-      if (currentUrl === lastUrl) return;
-      lastUrl = currentUrl;
-      if (
-        UI.currentPageType === UI.PAGE_TYPES.JOB_LIST &&
-        !state.isRunning &&
-        state.ui.activePanelTab === "comments" &&
-        location.pathname.includes("/jobs")
-      ) {
-        setTimeout(() => {
-          Core.loadAndDisplayComments();
-        }, 450);
-      }
-    };
+  if (!_skipAutoInit) {
+    if (document.readyState === "complete") {
+      init();
+    } else {
+      window.addEventListener("load", init, { once: true });
+    }
 
-    const wrapHistoryMethod = (methodName) => {
-      const original = history[methodName];
-      if (typeof original !== "function") return;
-      history[methodName] = function (...args) {
-        const ret = original.apply(this, args);
-        setTimeout(onUrlChange, 0);
-        return ret;
+    // 轻量 SPA 路由变化监听（支持职位页/聊天页无缝自动切换面板并停止旧任务）
+    (function setupLightweightRouteWatcher() {
+      let lastUrl = location.href;
+      const onUrlChange = () => {
+        const currentUrl = location.href;
+        if (currentUrl === lastUrl) return;
+        lastUrl = currentUrl;
+
+        const targetPageType = location.pathname.includes("/chat")
+          ? UI.PAGE_TYPES.CHAT
+          : UI.PAGE_TYPES.JOB_LIST;
+
+        if (UI.currentPageType && UI.currentPageType !== targetPageType) {
+          if (state.isRunning) {
+            if (UI.currentPageType === UI.PAGE_TYPES.CHAT) {
+              toggleChatProcess();
+            } else {
+              toggleProcess();
+            }
+          }
+          Core.clearMessageObserver();
+          DOMCache.clear();
+          UI.init();
+          Core.log(
+            targetPageType === UI.PAGE_TYPES.CHAT
+              ? "检测到切换至沟通页，已自动切换为「智能聊天」面板"
+              : "检测到切换至职位页，已自动切换为「智能海投」面板",
+            "success"
+          );
+          return;
+        }
+
+        if (
+          UI.currentPageType === UI.PAGE_TYPES.JOB_LIST &&
+          !state.isRunning &&
+          state.ui.activePanelTab === "comments" &&
+          location.pathname.includes("/jobs")
+        ) {
+          setTimeout(() => {
+            Core.loadAndDisplayComments();
+          }, 450);
+        }
       };
-    };
-    wrapHistoryMethod("pushState");
-    wrapHistoryMethod("replaceState");
-    window.addEventListener("popstate", onUrlChange);
-    window.addEventListener("hashchange", onUrlChange);
-  })();
+
+      const wrapHistoryMethod = (methodName) => {
+        const original = history[methodName];
+        if (typeof original !== "function") return;
+        history[methodName] = function (...args) {
+          const ret = original.apply(this, args);
+          setTimeout(onUrlChange, 0);
+          return ret;
+        };
+      };
+      wrapHistoryMethod("pushState");
+      wrapHistoryMethod("replaceState");
+      window.addEventListener("popstate", onUrlChange);
+      window.addEventListener("hashchange", onUrlChange);
+    })();
+  }
 
   function addGreetingItem() {
     if (!state.settings.greetingsList) {
@@ -7501,5 +10822,32 @@
       state.settings.greetingsList = [];
     }
     renderGreetingsList();
+  }
+
+  // Node.js 自动化测试导出钩子（浏览器油猴环境下 module 不存在且无测试标志，零全局污染）
+  const _testExports = {
+    CONFIG,
+    state,
+    parseKeywords,
+    matchKeywords,
+    parseSalaryDetail,
+    evaluateSalary,
+    DOMCache,
+    StorageManager,
+    DeliveredRecordManager,
+    StatePersistence,
+    ChatSessionManager,
+    ChatIntentAnalyzer,
+    HRInteractionManager,
+    Core,
+    UI,
+    toggleProcess,
+    toggleChatProcess,
+  };
+  if (typeof globalThis !== "undefined" && globalThis.__BOSS_HELPER_TEST__) {
+    globalThis.__BOSS_HELPER_EXPORTS__ = _testExports;
+  }
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = _testExports;
   }
 })();
